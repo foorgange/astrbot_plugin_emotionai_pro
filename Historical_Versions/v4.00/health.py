@@ -2,12 +2,11 @@
 import asyncio
 import psutil
 import time
-import logging  
+from astrbot.api import logger
 from typing import Dict, Any
 from dataclasses import dataclass
 
 # 创建日志记录器
-logger = logging.getLogger(__name__)
 
 @dataclass
 class SystemHealth:

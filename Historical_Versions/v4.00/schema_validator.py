@@ -6,9 +6,8 @@ import json
 from pathlib import Path
 from typing import Dict, Any
 from jsonschema import validate, ValidationError
-import logging
+from astrbot.api import logger
 
-logger = logging.getLogger(__name__)
 
 class ConfigValidator:
     """配置文件验证器"""
