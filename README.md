@@ -7,13 +7,13 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/foorgange/astrbot-plugin-emotionai_pro/releases">
+  <a href="https://github.com/foorgange/astrbot_plugin_emotionai_pro/releases">
     <img src="https://img.shields.io/badge/Latest_Version-v4.4.0-blue?style=for-the-badge&color=76bad9" alt="Latest Version: v4.4.0">
   </a>
   <a href="https://github.com/AstrBotDevs/AstrBot">
     <img src="https://img.shields.io/badge/AstrBot-Plugin-ff69b4?style=for-the-badge" alt="AstrBot Plugin">
   </a>
-  <a href="https://github.com/foorgange/astrbot-plugin-emotionai_pro">
+  <a href="https://github.com/foorgange/astrbot_plugin_emotionai_pro">
     <img src="https://img.shields.io/badge/Plugin-EmotionAI_Pro-blueviolet?style=for-the-badge" alt="EmotionAI Pro">
   </a>
   <img src="https://img.shields.io/badge/Python-3.12%2B-3776AB?style=for-the-badge" alt="Python 3.12+">
