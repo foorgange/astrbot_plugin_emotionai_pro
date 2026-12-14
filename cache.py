@@ -30,7 +30,7 @@ class LRUCacheShard:
     def __init__(self, max_size: int = 100, shard_id: int = 0):
         self.max_size = max_size
         self.shard_id = shard_id
-        self.cache: OrderedDict[str, Tuple[Any, float, float]] = OrderedDict()  # (value, expires_at, access_time)
+        self.cache: OrderedDict[str, Tuple[Any, float, float, int]] = OrderedDict()  # (value, expires_at, access_time, size)
         self.stats = CacheStats()
         self.lock = asyncio.Lock()
         self.total_size = 0  # 跟踪总大小（字节）
@@ -44,17 +44,17 @@ class LRUCacheShard:
             if key not in self.cache:
                 return None
                 
-            value, expires_at, _ = self.cache[key]
+            value, expires_at, _, item_size = self.cache[key]
             current_time = time.time()
             
             if current_time >= expires_at:
                 # 过期删除
                 del self.cache[key]
-                self._update_size(key, value, remove=True)
+                self.total_size -= item_size
                 return None
             
             # 更新访问时间和移动到最近使用
-            self.cache[key] = (value, expires_at, current_time)
+            self.cache[key] = (value, expires_at, current_time, item_size)
             self.cache.move_to_end(key)
             self.stats.hit_count += 1
             return value
@@ -65,14 +65,16 @@ class LRUCacheShard:
             current_time = time.time()
             expires_at = current_time + ttl
 
-            # 只估算一次大小，供删除旧值 / 内存检查 / 写入 三处复用
+            # 大小计量使用写入时快照，不随对象原地修改而变化。
             estimated_size = self._estimate_size(key, value)
 
             # 如果键已存在，先删除旧值
             if key in self.cache:
-                old_value, _, _ = self.cache[key]
-                self._update_size(key, old_value, remove=True)
-                del self.cache[key]
+                _, _, _, old_size = self.cache.pop(key)
+                self.total_size -= old_size
+
+            if estimated_size > self.max_memory_bytes:
+                return
 
             # 检查大小限制（条目数和内存）
             if len(self.cache) >= self.max_size:
@@ -80,10 +82,10 @@ class LRUCacheShard:
 
             # 检查内存限制
             if self.total_size + estimated_size > self.max_memory_bytes:
-                await self._evict_by_memory()
+                await self._evict_by_memory(estimated_size)
 
-            self.cache[key] = (value, expires_at, current_time)
-            self._update_size(key, value, remove=False, estimated_size=estimated_size)
+            self.cache[key] = (value, expires_at, current_time, estimated_size)
+            self.total_size += estimated_size
     
     def _estimate_size(self, key: str, value: Any) -> int:
         """估算对象大小"""
@@ -105,37 +107,20 @@ class LRUCacheShard:
         except Exception:
             return 1000  # 默认1KB
 
-    def _update_size(self, key: str, value: Any, remove: bool = False,
-                     estimated_size: Optional[int] = None):
-        """更新大小跟踪
-
-        estimated_size 可传入已算好的值，避免对同一对象重复估算。
-        """
-        if estimated_size is None:
-            estimated_size = self._estimate_size(key, value)
-        if remove:
-            self.total_size = max(0, self.total_size - estimated_size)
-        else:
-            self.total_size += estimated_size
-    
     async def _evict_oldest(self, count: int = 1):
         """淘汰最旧的项目"""
         evicted = 0
         while evicted < count and self.cache:
-            oldest_key, (oldest_value, _, _) = self.cache.popitem(last=False)
-            self._update_size(oldest_key, oldest_value, remove=True)
+            _, (_, _, _, item_size) = self.cache.popitem(last=False)
+            self.total_size -= item_size
             self.stats.eviction_count += 1
             evicted += 1
     
-    async def _evict_by_memory(self):
+    async def _evict_by_memory(self, incoming_size: int):
         """根据内存使用淘汰项目"""
-        target_reduction = self.total_size - (self.max_memory_bytes * 0.8)  # 减少到80%
-        bytes_freed = 0
-        
-        while bytes_freed < target_reduction and self.cache:
-            oldest_key, (oldest_value, _, _) = self.cache.popitem(last=False)
-            item_size = self._estimate_size(oldest_key, oldest_value)
-            bytes_freed += item_size
+        target_size = self.max_memory_bytes * 0.8
+        while self.total_size + incoming_size > target_size and self.cache:
+            _, (_, _, _, item_size) = self.cache.popitem(last=False)
             self.total_size -= item_size
             self.stats.eviction_count += 1
     
@@ -143,9 +128,8 @@ class LRUCacheShard:
         """删除缓存键"""
         async with self.lock:
             if key in self.cache:
-                value, _, _ = self.cache[key]
-                del self.cache[key]
-                self._update_size(key, value, remove=True)
+                _, _, _, item_size = self.cache.pop(key)
+                self.total_size -= item_size
                 return True
             return False
     
@@ -162,16 +146,15 @@ class LRUCacheShard:
 
             # 单次遍历收集过期键，避免先建列表再逐个删除的二次开销
             expired_keys = [
-                key for key, (_, expires_at, _) in self.cache.items()
+                key for key, (_, expires_at, _, _) in self.cache.items()
                 if current_time >= expires_at
             ]
 
             bytes_freed = 0
             for key in expired_keys:
-                value, _, _ = self.cache.pop(key)
-                item_size = self._estimate_size(key, value)
+                _, _, _, item_size = self.cache.pop(key)
                 bytes_freed += item_size
-                self.total_size = max(0, self.total_size - item_size)
+                self.total_size -= item_size
 
             return len(expired_keys), bytes_freed
     
@@ -293,7 +276,7 @@ class ShardedTTLCache:
     
     def _record_access_pattern(self, key: str):
         """记录访问模式用于优化"""
-        if len(self._access_pattern) >= self._pattern_limit:
+        if key not in self._access_pattern and len(self._access_pattern) >= self._pattern_limit:
             # 删除最旧的记录
             oldest_key = next(iter(self._access_pattern))
             del self._access_pattern[oldest_key]
@@ -310,7 +293,7 @@ class ShardedTTLCache:
         """设置缓存值"""
         self._record_access_pattern(key)
         shard = self._get_shard(key)
-        ttl = ttl or self.default_ttl
+        ttl = self.default_ttl if ttl is None else ttl
         await shard.set(key, value, ttl)
     
     async def delete(self, key: str) -> bool:

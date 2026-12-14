@@ -1,4 +1,4 @@
-# EmotionAI Pro · v4.3.3
+# EmotionAI Pro · v4.4.0
 
 <p align="center">面向 AstrBot 的情感与关系插件，让角色态度随相处自然变化</p>
 
@@ -8,7 +8,7 @@
 
 <p align="center">
   <a href="https://github.com/foorgange/astrbot-plugin-emotionai_pro/releases">
-    <img src="https://img.shields.io/badge/Latest_Version-v4.3.3-blue?style=for-the-badge&color=76bad9" alt="Latest Version: v4.3.3">
+    <img src="https://img.shields.io/badge/Latest_Version-v4.4.0-blue?style=for-the-badge&color=76bad9" alt="Latest Version: v4.4.0">
   </a>
   <a href="https://github.com/AstrBotDevs/AstrBot">
     <img src="https://img.shields.io/badge/AstrBot-Plugin-ff69b4?style=for-the-badge" alt="AstrBot Plugin">
@@ -39,7 +39,7 @@
 
 **EmotionAI Pro** 是一个面向 [AstrBot](https://github.com/AstrBotDevs/AstrBot) 的情感与关系插件。它在对话前后维护好感度、亲密度、情绪和关系阶段，让角色对同一个人的态度随相处自然变化。
 
-适合群聊互动、私聊陪伴、角色扮演与剧情养成：高好感时更愿意记住细节，好感降低时更冷淡、更有边界感。插件不接管 `system_prompt`，也不改写 AstrBot 会话历史；用户状态、长期记忆和全局心情都保存在插件自己的本地 JSON 文件中。
+适合群聊互动、私聊陪伴、角色扮演与剧情养成：高好感时更愿意记住细节，好感降低时更冷淡、更有边界感。插件不接管 `system_prompt`，也不改写 AstrBot 会话历史；用户状态、长期与短期记忆和全局心情都保存在插件自己的本地 JSON 文件中。
 
 > [!NOTE]
 > 情感状态是「数值 + 提示词」的模拟。辅助 LLM 不可用时会走本地兜底，不阻塞主回复。
@@ -107,6 +107,7 @@
 | `关系阶段` | 查看阶段、权重与进阶建议 |
 | `心情` | 查看当前心情与变化原因 |
 | `缓存统计` | 查看缓存命中率与内存使用 |
+| `调试事件` / `调试记忆` | 查看最近请求摘要与自身记忆状态（普通用户仅脱敏数据，管理员可查看完整信息） |
 
 ### 管理员命令
 
@@ -122,7 +123,6 @@
 | `备份数据` | 创建数据快照 |
 | `清理初始用户` | 清理不活跃的初始状态 |
 | `修复互动统计` | 修正正负互动统计 |
-| `调试事件` / `调试记忆` | 输出排障信息 |
 
 <a id="config"></a>
 
@@ -172,6 +172,7 @@
 data/plugin_data/astrbot_plugin_emotionai_pro/emotionai_pro/
 ├── user_emotion_data.json   # 用户状态
 ├── long_term_memory.json    # 长期记忆
+├── short_term_memory.json   # 短期记忆（近 72 小时）
 ├── global_mood.json         # 全局心情
 └── backups/                 # 管理员手动备份
 ```

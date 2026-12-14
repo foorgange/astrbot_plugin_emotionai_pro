@@ -1,5 +1,4 @@
 # memory.py
-import heapq
 import math
 import re
 import time
@@ -11,7 +10,6 @@ from dataclasses import dataclass
 
 from astrbot.api import logger
 
-from .cache import ShardedTTLCache
 from .storage import UserStateRepository
 from .constants import TimeConstants, UpdateThresholds
 from . import relationship_style
@@ -23,6 +21,14 @@ HARD_MAX_PER_USER = 100
 # 记忆召回时的时间衰减半衰期（天）。长期关系里旧记忆不该瞬间失效，
 # 但“最近发生的事”仍有更高权重。
 RECALL_HALF_LIFE_DAYS = 45.0
+
+# 短期记忆：最近互动的持久化摘要（不要求达到长期阈值）。
+# 每用户保留最近 10 条，仅保留近 72 小时内的记录。
+SHORT_TERM_LIMIT_PER_USER = 10
+SHORT_TERM_RETENTION_HOURS = 72
+
+# 长期记忆中“重要事件”的判定线（与“近期重要互动”口径一致）。
+IMPORTANT_SIGNIFICANCE_THRESHOLD = 7
 
 @dataclass
 class InteractionRecord:
@@ -235,6 +241,15 @@ def _recency_score(timestamp: float, now: Optional[float] = None) -> float:
         age_days = 0.0
     return math.exp(-age_days / RECALL_HALF_LIFE_DAYS)
 
+
+def _debug_excerpt(value: Any, limit: int = 40) -> str:
+    """把调试输出里的消息压成单行短摘要。"""
+    text = re.sub(r"\s+", " ", str(value or "")).strip()
+    if len(text) <= limit:
+        return text
+    return text[: limit - 1] + "…"
+
+
 class EnhancedMemorySystem:
     """增强记忆系统 - 完全优化版本"""
     
@@ -261,18 +276,10 @@ class EnhancedMemorySystem:
             threshold = UpdateThresholds.EMOTIONAL_SIGNIFICANCE
         self.significance_threshold = threshold
         
-        # 短期记忆缓存 - 按用户分组
-        self.short_term_memory = ShardedTTLCache(
-            max_size=100,  # 100个用户
-            default_ttl=TimeConstants.ONE_HOUR * 2  # 2小时
-        )
-        
-        # 重要事件记忆 - 全局优先队列
-        # tuple: (-significance, timestamp, seq, event)。seq 用来避免
-        # significance/timestamp 完全相同时继续比较 dict 而 TypeError。
-        self.important_events: List[Tuple[int, float, int, Dict[str, Any]]] = []
-        self._important_seq = 0
-        self.important_events_lock = asyncio.Lock()
+        # 短期记忆 - 按用户分组，持久化到 short_term_memory.json
+        self.short_term_retention_hours = SHORT_TERM_RETENTION_HOURS
+        self._short_term_memory: Dict[str, List[InteractionRecord]] = {}
+        self.important_significance_threshold = IMPORTANT_SIGNIFICANCE_THRESHOLD
         
         # 内存中的长期记忆 - 按用户组织
         self._long_term_memory: Dict[str, Deque[InteractionRecord]] = {}
@@ -298,28 +305,49 @@ class EnhancedMemorySystem:
         await self._ensure_memory_loaded()
 
     async def _ensure_memory_loaded(self):
-        """确保记忆数据已加载"""
+        """确保长期/短期记忆数据已加载"""
+        seeded_short_term = False
         async with self._memory_lock:
             if not self._memory_loaded:
                 try:
                     if self.repository is None:
                         self._long_term_memory = {}
+                        self._short_term_memory = {}
                     else:
                         memory_data = await self.repository.get_memory_data()
                         self._long_term_memory = self._deserialize_memory_data(memory_data)
+
+                        short_getter = getattr(
+                            self.repository, "get_short_term_memory_data", None
+                        )
+                        short_data = (
+                            await short_getter() if callable(short_getter) else {}
+                        )
+                        self._short_term_memory = self._deserialize_short_term_data(
+                            short_data
+                        )
+                        # 旧版本没有短期记忆文件：用仍在窗口内的长期记录补种，
+                        # 避免升级/重启后活动用户的短期记忆直接为 0。
+                        seeded_short_term = self._seed_short_term_memory()
 
                     # 构建索引
                     self._build_memory_index()
 
                     self._memory_loaded = True
                     self._load_failed = False
-                    logger.info(f"加载了 {len(self._long_term_memory)} 个用户的长期记忆")
+                    logger.info(
+                        f"加载了 {len(self._long_term_memory)} 个用户的长期记忆、"
+                        f"{len(self._short_term_memory)} 个用户的短期记忆"
+                    )
 
                 except Exception as e:
                     logger.error(f"加载记忆数据失败: {e}")
                     self._long_term_memory = {}
+                    self._short_term_memory = {}
                     self._memory_loaded = True
                     self._load_failed = True
+        if seeded_short_term:
+            await self._save_short_term_memory()
     
     def _deserialize_memory_data(self, memory_data: Dict[str, Any]) -> Dict[str, Deque[InteractionRecord]]:
         """反序列化记忆数据。
@@ -349,7 +377,70 @@ class EnhancedMemorySystem:
         for user_key, records in self._long_term_memory.items():
             result[user_key] = [record.to_dict() for record in records]
         return result
-    
+
+    def _deserialize_short_term_data(
+        self, data: Dict[str, Any]
+    ) -> Dict[str, List[InteractionRecord]]:
+        """反序列化短期记忆，过滤超期记录并限制每用户条数。"""
+        result: Dict[str, List[InteractionRecord]] = {}
+        if not isinstance(data, dict):
+            return result
+        cutoff = time.time() - SHORT_TERM_RETENTION_HOURS * 3600
+        for user_key, records in data.items():
+            if not isinstance(records, list):
+                continue
+            parsed: List[InteractionRecord] = []
+            for record_data in records[-SHORT_TERM_LIMIT_PER_USER:]:
+                try:
+                    record = InteractionRecord.from_dict(record_data)
+                except Exception as e:
+                    logger.error(f"反序列化短期记忆记录失败: {e}")
+                    continue
+                if record.timestamp >= cutoff:
+                    parsed.append(record)
+            if parsed:
+                result[str(user_key)] = parsed[-SHORT_TERM_LIMIT_PER_USER:]
+        return result
+
+    def _serialize_short_term_data(self) -> Dict[str, Any]:
+        """序列化短期记忆数据"""
+        return {
+            str(user_key): [record.to_dict() for record in records]
+            for user_key, records in self._short_term_memory.items()
+            if records
+        }
+
+    def _seed_short_term_memory(self) -> bool:
+        """从长期记忆中仍在保留窗口内的记录补种短期记忆。"""
+        cutoff = time.time() - SHORT_TERM_RETENTION_HOURS * 3600
+        changed = False
+        for user_key, records in self._long_term_memory.items():
+            if self._short_term_memory.get(user_key):
+                continue
+            recent = [
+                record for record in records if record.timestamp >= cutoff
+            ][-SHORT_TERM_LIMIT_PER_USER:]
+            if recent:
+                self._short_term_memory[user_key] = recent
+                changed = True
+        return changed
+
+    def _prune_short_term_memory(self) -> int:
+        """清理超期的短期记忆记录，返回移除条数。"""
+        cutoff = time.time() - SHORT_TERM_RETENTION_HOURS * 3600
+        removed = 0
+        for user_key in list(self._short_term_memory.keys()):
+            records = self._short_term_memory.get(user_key, [])
+            kept = [
+                record for record in records if record.timestamp >= cutoff
+            ][-SHORT_TERM_LIMIT_PER_USER:]
+            removed += max(0, len(records) - len(kept))
+            if kept:
+                self._short_term_memory[user_key] = kept
+            else:
+                del self._short_term_memory[user_key]
+        return removed
+
     def _build_memory_index(self):
         """构建记忆索引"""
         self._memory_index.clear()
@@ -385,9 +476,10 @@ class EnhancedMemorySystem:
         """清理记忆"""
         try:
             # 清理短期记忆中的过期条目
-            cleanup_result = await self.short_term_memory.cleanup_all_expired()
-            if cleanup_result['total_cleaned'] > 0:
-                logger.info(f"清理短期记忆: {cleanup_result['total_cleaned']}条")
+            removed = self._prune_short_term_memory()
+            if removed > 0:
+                logger.info(f"清理短期记忆: {removed}条")
+                await self._save_short_term_memory()
             
             # 检查长期记忆大小
             total_records = sum(len(records) for records in self._long_term_memory.values())
@@ -458,6 +550,9 @@ class EnhancedMemorySystem:
           召回使用；
         - 高好感降低写入门槛（愿意记细节），低好感提高门槛（只记重要/
           冲突事件）。不传 favor 时保持 v4.1 的原始阈值行为。
+
+        返回写入决策摘要（``written`` / ``threshold`` 等），供调试命令展示；
+        内部异常时返回 None，不向主流程抛出。
         """
         try:
             await self._ensure_memory_loaded()
@@ -496,12 +591,12 @@ class EnhancedMemorySystem:
             # “态度冷”会失去记忆依据。负情绪价事件单独放宽两分。
             if valence < 0 and favor_value < 0:
                 effective_threshold = max(1, effective_threshold - 2)
-            if significance >= effective_threshold:
+            written = significance >= effective_threshold
+            if written:
                 # 只传两个位置参数：旧测试/第三方可能用
                 # ``_add_to_long_term_memory(user_key, interaction)`` 的签名
                 # 打桩；favor 已写进 interaction.favor_at_time。
                 await self._add_to_long_term_memory(user_key, new_interaction)
-                await self._remember_important_event(user_key, new_interaction)
                 await self._save_long_term_memory()
                 logger.info(
                     f"添加到长期记忆 - 用户: {user_key}, 意义: "
@@ -509,46 +604,32 @@ class EnhancedMemorySystem:
                     f"情绪价: {valence}"
                 )
 
+            return {
+                "significance": significance,
+                "threshold": effective_threshold,
+                "written": written,
+                "valence": valence,
+                "kind": kind,
+            }
+
         except Exception as e:
             logger.error(f"添加互动到记忆系统失败: {e}")
             # 不重新抛出异常，避免影响主流程
-
-    async def _remember_important_event(self, user_key: str,
-                                        interaction: InteractionRecord) -> None:
-        """记录重要事件（内存优先队列，最多 50 条）。"""
-        async with self.important_events_lock:
-            self._important_seq += 1
-            heapq.heappush(
-                self.important_events,
-                (-interaction.significance, interaction.timestamp,
-                 self._important_seq, {
-                     'user_key': user_key,
-                     'user_msg': interaction.user_msg[:100],
-                     'significance': interaction.significance,
-                     'timestamp': interaction.timestamp,
-                 }),
-            )
-            if len(self.important_events) > 50:
-                heapq.heappop(self.important_events)
+            return None
 
     async def _add_to_short_term_memory(self, user_key: str, interaction: InteractionRecord):
-        """添加到短期记忆"""
+        """添加到短期记忆（持久化，保留最近 72 小时/最多 10 条）"""
         try:
-            # 获取现有近期互动
-            recent_interactions = await self.short_term_memory.get(f"recent_{user_key}")
-            if recent_interactions is None:
-                recent_interactions = []
-            
-            # 添加到列表
+            cutoff = time.time() - SHORT_TERM_RETENTION_HOURS * 3600
+            recent_interactions = [
+                record for record in self._short_term_memory.get(user_key, [])
+                if record.timestamp >= cutoff
+            ]
             recent_interactions.append(interaction)
-            
-            # 只保留最近10条
-            if len(recent_interactions) > 10:
-                recent_interactions = recent_interactions[-10:]
-            
-            # 保存回缓存
-            await self.short_term_memory.set(f"recent_{user_key}", recent_interactions)
-            
+            self._short_term_memory[user_key] = recent_interactions[
+                -SHORT_TERM_LIMIT_PER_USER:
+            ]
+            await self._save_short_term_memory()
         except Exception as e:
             logger.error(f"添加到短期记忆失败: {e}")
     
@@ -603,6 +684,24 @@ class EnhancedMemorySystem:
                 await self.repository.save_memory_data(memory_data)
         except Exception as e:
             logger.error(f"保存长期记忆失败: {e}")
+
+    async def _save_short_term_memory(self):
+        """保存短期记忆（带校验和与备份；未加载且为空时跳过避免覆盖）。"""
+        try:
+            if self.repository is None:
+                return
+            if not self._memory_loaded and not self._short_term_memory:
+                return
+            if self._load_failed and not self._short_term_memory:
+                logger.error("短期记忆加载失败且内存为空，跳过保存以避免覆盖原存档")
+                return
+            saver = getattr(self.repository, "save_short_term_memory_data", None)
+            if not callable(saver):
+                return
+            async with self._memory_lock:
+                await saver(self._serialize_short_term_data())
+        except Exception as e:
+            logger.error(f"保存短期记忆失败: {e}")
     
     _KIND_PREFIX = {
         "preference": "对方曾提到：",
@@ -642,13 +741,16 @@ class EnhancedMemorySystem:
                                    favor: Any = 0, intimacy: Any = 0,
                                    mood_valence: int = 0,
                                    max_items: Optional[int] = None,
-                                   enabled: bool = True) -> str:
+                                   enabled: bool = True,
+                                   record_recall: bool = True) -> str:
         """好感度驱动的长期记忆注入文本。
 
         - 先加载存档（解决重启后第一轮看不到记忆的问题）；
         - 关系统计照旧保留；
         - 高好感召回更多具体记忆，低好感只召回少量负面/边界记忆；
-        - 当前心情与记忆情绪价一致时略微加权（mood-congruent recall）。
+        - 当前心情与记忆情绪价一致时略微加权（mood-congruent recall）；
+        - ``record_recall=False`` 时只预览召回结果，不更新记忆的
+          ``last_recalled_at`` / ``recall_count``（供调试命令使用）。
 
         返回值只用于请求尾部的 ``extra_user_content_parts``，不进入
         system_prompt 或历史 contexts，因此不会破坏前缀缓存。
@@ -718,8 +820,9 @@ class EnhancedMemorySystem:
                     continue
                 seen.add(snippet)
                 lines.append(snippet)
-                record.last_recalled_at = now
-                record.recall_count = max(0, int(record.recall_count)) + 1
+                if record_recall:
+                    record.last_recalled_at = now
+                    record.recall_count = max(0, int(record.recall_count)) + 1
 
             if len(lines) == 2:
                 lines.append("- 暂无具体记忆")
@@ -732,103 +835,148 @@ class EnhancedMemorySystem:
         """获取关系上下文（长期记忆）- 修复同步方法"""
         try:
             long_term = self._long_term_memory.get(user_key, [])
-            
-            # 重要事件计数 - 现在使用同步方式
-            important_count = 0
-            important_events_copy = []
-            
-            # 复制重要事件列表以避免竞争条件
-            try:
-                # 注意：这里不能使用async with，所以我们需要其他方式
-                # 创建一个临时副本
-                if hasattr(self, 'important_events_lock'):
-                    # 如果是异步环境，可以通过事件循环获取
-                    import asyncio
-                    try:
-                        # 尝试同步获取锁，如果可能的话
-                        loop = asyncio.get_event_loop()
-                        if loop.is_running():
-                            # 事件循环正在运行，我们需要其他方法
-                            # 创建一个同步副本
-                            important_events_copy = self.important_events.copy()
-                        else:
-                            # 事件循环没有运行，可以直接访问
-                            important_events_copy = self.important_events.copy()
-                    except Exception:
-                        # 出错时使用空列表
-                        important_events_copy = []
-                else:
-                    important_events_copy = self.important_events.copy()
-            except Exception:
-                important_events_copy = []
-            
-            # 统计重要事件
-            for _, _, _, event in important_events_copy:
-                if event.get('user_key') == user_key:
-                    important_count += 1
-            
+
             context = "【长期关系发展轨迹】\n"
             if long_term:
                 context += f"深度互动次数: {len(long_term)}\n"
-                
-                # 计算平均情感意义
-                if long_term:
-                    avg_significance = sum(item.significance for item in long_term) / len(long_term)
-                    context += f"平均情感深度: {avg_significance:.1f}/10\n"
-                
-                # 最近的重要互动
-                recent_significant = [item for item in long_term if item.significance >= 7]
+                avg_significance = sum(item.significance for item in long_term) / len(long_term)
+                context += f"平均情感深度: {avg_significance:.1f}/10\n"
+
+                recent_significant = [
+                    item for item in long_term
+                    if item.significance >= IMPORTANT_SIGNIFICANCE_THRESHOLD
+                ]
                 if recent_significant:
                     context += f"近期重要互动: {len(recent_significant)}次\n"
-            
-            if important_count > 0:
-                context += f"重要时刻: {important_count}个\n"
-            
-            if not long_term and important_count == 0:
+            else:
                 context += "暂无长期互动记录\n"
-            
+
             return context
-            
+
         except Exception as e:
             logger.error(f"获取关系上下文失败: {e}")
             return "【长期关系】记忆系统暂时不可用\n"
     
-    async def get_recent_context(self, user_key: str) -> str:
-        """获取近期对话上下文"""
+    async def get_recent_context(
+        self, user_key: str, include_metrics: bool = True
+    ) -> str:
+        """获取近期对话上下文（展示最近 5 条互动摘要）。
+
+        ``include_metrics=False`` 时不输出情感意义等内部指标，供面向普通用户的
+        脱敏视图使用。
+        """
         try:
-            recent = await self.short_term_memory.get(f"recent_{user_key}")
-            
+            await self._ensure_memory_loaded()
+            recent = self._short_term_memory.get(user_key)
+
             if recent is None:
-                return "暂无近期对话记忆"
-            
+                return "【近期对话记忆】\n暂无近期对话记忆"
+
             if not isinstance(recent, list):
                 logger.error(f"近期对话数据格式错误，期望list，实际为{type(recent)}")
-                return "近期对话记忆格式异常"
-            
+                return "【近期对话记忆】\n近期对话记忆格式异常"
+
             if not recent:
-                return "暂无近期对话"
-            
-            context = "【近期对话记忆】\n"
-            for i, interaction in enumerate(recent[-5:], 1):  # 最多显示5条
+                return "【近期对话记忆】\n暂无近期对话"
+
+            lines = [f"【近期对话记忆（最近 {min(5, len(recent))} 条）】"]
+            for i, interaction in enumerate(recent[-5:], 1):
                 try:
-                    user_msg = str(interaction.user_msg)
-                    if len(user_msg) > 30:
-                        user_msg = user_msg[:27] + "..."
-                    
-                    significance = interaction.significance
-                    time_str = time.strftime("%H:%M", time.localtime(interaction.timestamp))
-                    
-                    context += f"{i}. [{time_str}] 用户: {user_msg}\n"
-                    context += f"   情感意义: {significance}/10\n"
+                    when = time.strftime(
+                        "%m-%d %H:%M", time.localtime(interaction.timestamp)
+                    )
+                    user_msg = _debug_excerpt(interaction.user_msg, 40)
+                    ai_msg = _debug_excerpt(interaction.ai_response, 40)
+                    if include_metrics:
+                        lines.append(
+                            f"{i}. [{when}] 情感意义 {interaction.significance}/10"
+                        )
+                    else:
+                        lines.append(f"{i}. [{when}]")
+                    lines.append(f"   用户：{user_msg or '（空）'}")
+                    lines.append(f"   回复：{ai_msg or '（空）'}")
                 except Exception as e:
                     logger.error(f"处理单条互动记录时出错: {e}")
                     continue
-            
-            return context
-            
+
+            return "\n".join(lines)
+
         except Exception as e:
             logger.error(f"获取近期上下文失败，用户{user_key}，错误: {e}")
-            return "获取近期对话失败"
+            return "【近期对话记忆】\n获取近期对话失败"
+
+    async def get_long_term_preview(
+        self, user_key: str, limit: int = 5, include_metrics: bool = True
+    ) -> str:
+        """获取最近若干条长期记忆的精简文本（调试命令用）。
+
+        ``include_metrics=False`` 时不输出情感意义，供脱敏视图使用。
+        """
+        try:
+            await self._ensure_memory_loaded()
+            records = list(self._long_term_memory.get(user_key, []))
+            if not records:
+                return "【长期记忆】\n暂无长期记忆"
+
+            try:
+                limit = max(1, int(limit))
+            except (TypeError, ValueError):
+                limit = 5
+
+            lines = [f"【长期记忆（最近 {min(limit, len(records))} 条）】"]
+            for index, record in enumerate(reversed(records[-limit:]), 1):
+                snippet = self._memory_snippet(record).removeprefix("- ").strip()
+                if not snippet:
+                    continue
+                if include_metrics:
+                    lines.append(
+                        f"{index}. 意义 {record.significance}/10 · {snippet}"
+                    )
+                else:
+                    lines.append(f"{index}. {snippet}")
+
+            if len(lines) == 1:
+                return "【长期记忆】\n暂无长期记忆"
+            return "\n".join(lines)
+
+        except Exception as e:
+            logger.error(f"获取长期记忆预览失败，用户{user_key}，错误: {e}")
+            return "【长期记忆】\n获取长期记忆失败"
+
+    async def build_short_term_context(
+        self, user_key: str, limit: int = 3
+    ) -> str:
+        """构建最近互动回顾（会话上下文被裁剪或为空时供注入参考）。
+
+        只读取短期记忆，不修改任何召回元数据。
+        """
+        try:
+            await self._ensure_memory_loaded()
+            records = list(self._short_term_memory.get(user_key, []))
+            if not records:
+                return ""
+            try:
+                limit = max(1, int(limit))
+            except (TypeError, ValueError):
+                limit = 3
+
+            lines = []
+            seen = set()
+            for record in reversed(records[-limit:]):
+                snippet = self._memory_snippet(record)
+                if not snippet or snippet in seen:
+                    continue
+                seen.add(snippet)
+                lines.append(snippet)
+            if not lines:
+                return ""
+            return (
+                "【最近互动回顾（保持对话连续性，仅供参考）】\n"
+                + "\n".join(lines)
+            )
+        except Exception as e:
+            logger.error(f"构建最近互动回顾失败，用户{user_key}：{e}")
+            return ""
     
     async def get_user_memory_stats(self, user_key: str) -> Dict[str, Any]:
         """获取用户记忆统计"""
@@ -836,18 +984,26 @@ class EnhancedMemorySystem:
         
         try:
             long_term = self._long_term_memory.get(user_key, [])
-            recent = await self.short_term_memory.get(f"recent_{user_key}") or []
-            
-            # 计算重要事件数量
-            important_count = 0
-            async with self.important_events_lock:
-                for _, _, _, event in self.important_events:
-                    if event['user_key'] == user_key:
-                        important_count += 1
+            recent = self._short_term_memory.get(user_key, [])
+
+            # 重要事件 = 长期记忆中意义分达到重要线的事件（持久化，重启不丢）
+            important_count = sum(
+                1 for item in long_term
+                if item.significance >= IMPORTANT_SIGNIFICANCE_THRESHOLD
+            )
             
             # 计算统计信息
             total_significance = sum(item.significance for item in long_term)
             avg_significance = total_significance / len(long_term) if long_term else 0
+            last_interaction = 0.0
+            if long_term:
+                last_interaction = max(
+                    last_interaction, float(long_term[-1].timestamp or 0)
+                )
+            if recent:
+                last_interaction = max(
+                    last_interaction, float(recent[-1].timestamp or 0)
+                )
             
             # 按情感分类
             emotion_categories = {
@@ -877,7 +1033,7 @@ class EnhancedMemorySystem:
                 'avg_significance': avg_significance,
                 'total_significance': total_significance,
                 'emotion_distribution': emotion_categories,
-                'last_interaction': long_term[-1].timestamp if long_term else 0
+                'last_interaction': last_interaction
             }
             
         except Exception as e:
@@ -903,7 +1059,8 @@ class EnhancedMemorySystem:
             except asyncio.CancelledError:
                 pass
         
-        # 保存长期记忆
+        # 保存长期/短期记忆
         await self._save_long_term_memory()
+        await self._save_short_term_memory()
         
         logger.info("记忆系统已关闭")

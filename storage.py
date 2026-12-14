@@ -139,9 +139,13 @@ class UserStateRepository:
         
         self.user_storage = AtomicJSONStorage(data_dir / PathConstants.USER_DATA_FILE)
         self.memory_storage = AtomicJSONStorage(data_dir / PathConstants.LONG_TERM_MEMORY_FILE)
+        self.short_term_storage = AtomicJSONStorage(
+            data_dir / PathConstants.SHORT_TERM_MEMORY_FILE
+        )
         
         self._user_data: Dict[str, Dict[str, Any]] = {}
         self._memory_data: Dict[str, Any] = {}
+        self._short_term_data: Dict[str, Any] = {}
         self._loaded = False
         self._lock = asyncio.Lock()  # 添加锁，防止并发问题
     
@@ -151,6 +155,7 @@ class UserStateRepository:
             if not self._loaded:
                 self._user_data = await self.user_storage.load()
                 self._memory_data = await self.memory_storage.load()
+                self._short_term_data = await self.short_term_storage.load()
                 self._loaded = True
                 await self._migrate_stage_keys()
 
@@ -390,6 +395,18 @@ class UserStateRepository:
         async with self._lock:
             self._memory_data = data
             await self.memory_storage.save(self._memory_data)
+
+    async def get_short_term_memory_data(self) -> Dict[str, Any]:
+        """获取短期记忆数据"""
+        await self.load_all_data()
+        return self._short_term_data.copy()
+
+    async def save_short_term_memory_data(self, data: Dict[str, Any]):
+        """保存短期记忆数据"""
+        await self.load_all_data()
+        async with self._lock:
+            self._short_term_data = data
+            await self.short_term_storage.save(self._short_term_data)
     
 class BackupManager:
     """备份管理器 - 修复版本"""
@@ -413,7 +430,8 @@ class BackupManager:
             # 复制数据文件
             files_to_backup = [
                 PathConstants.USER_DATA_FILE,
-                PathConstants.LONG_TERM_MEMORY_FILE
+                PathConstants.LONG_TERM_MEMORY_FILE,
+                PathConstants.SHORT_TERM_MEMORY_FILE,
             ]
             
             backed_up_files = 0
@@ -445,7 +463,7 @@ class BackupManager:
             'backup_time': datetime.now().isoformat(),
             'file_count': file_count,
             'data_dir': str(self.data_dir),
-            'plugin_version': '4.3.3'
+            'plugin_version': '4.4.0'
         }
         
         metadata_path = backup_path / 'backup_metadata.json'

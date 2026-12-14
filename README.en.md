@@ -1,4 +1,4 @@
-# EmotionAI Pro · v4.3.3
+# EmotionAI Pro · v4.4.0
 
 <p align="center">An emotion and relationship plugin for AstrBot that lets a character's attitude evolve naturally over time</p>
 
@@ -8,7 +8,7 @@
 
 <p align="center">
   <a href="https://github.com/foorgange/astrbot-plugin-emotionai_pro/releases">
-    <img src="https://img.shields.io/badge/Latest_Version-v4.3.3-blue?style=for-the-badge&color=76bad9" alt="Latest Version: v4.3.3">
+    <img src="https://img.shields.io/badge/Latest_Version-v4.4.0-blue?style=for-the-badge&color=76bad9" alt="Latest Version: v4.4.0">
   </a>
   <a href="https://github.com/AstrBotDevs/AstrBot">
     <img src="https://img.shields.io/badge/AstrBot-Plugin-ff69b4?style=for-the-badge" alt="AstrBot Plugin">
@@ -39,7 +39,7 @@
 
 **EmotionAI Pro** is an emotion and relationship plugin for [AstrBot](https://github.com/AstrBotDevs/AstrBot). It maintains affection, intimacy, emotions, and relationship stages before and after each conversation, so a character's attitude toward the same person changes naturally as they spend more time together.
 
-It suits group interactions, private companionship, role-play, and story-driven progression: at high affection the character is more willing to remember details; as affection drops it becomes more distant and sets clearer boundaries. The plugin does not take over `system_prompt` and does not rewrite AstrBot session history; user state, long-term memories, and global mood are stored in the plugin's own local JSON files.
+It suits group interactions, private companionship, role-play, and story-driven progression: at high affection the character is more willing to remember details; as affection drops it becomes more distant and sets clearer boundaries. The plugin does not take over `system_prompt` and does not rewrite AstrBot session history; user state, long-term and short-term memories, and global mood are stored in the plugin's own local JSON files.
 
 > [!NOTE]
 > Emotional state is a simulation built from "values + prompts". When the auxiliary LLM is unavailable, the plugin falls back to local processing and does not block the main reply.
@@ -107,6 +107,7 @@ It suits group interactions, private companionship, role-play, and story-driven 
 | `关系阶段` | View the stage, weights, and progression suggestions |
 | `心情` | View the current mood and why it changed |
 | `缓存统计` | View cache hit rate and memory usage |
+| `调试事件` / `调试记忆` | Inspect the latest request summary and your own memory state (sanitized for regular users; admins can view full details) |
 
 ### Admin commands
 
@@ -122,7 +123,6 @@ It suits group interactions, private companionship, role-play, and story-driven 
 | `备份数据` | Create a data snapshot |
 | `清理初始用户` | Clean up inactive initial states |
 | `修复互动统计` | Correct positive/negative interaction stats |
-| `调试事件` / `调试记忆` | Output troubleshooting information |
 
 <a id="config"></a>
 
@@ -172,6 +172,7 @@ The rising threshold is higher than the falling threshold, forming a debounce hy
 data/plugin_data/astrbot_plugin_emotionai_pro/emotionai_pro/
 ├── user_emotion_data.json   # User state
 ├── long_term_memory.json    # Long-term memory
+├── short_term_memory.json   # Short-term memory (last 72 hours)
 ├── global_mood.json         # Global mood
 └── backups/                 # Manual admin backups
 ```

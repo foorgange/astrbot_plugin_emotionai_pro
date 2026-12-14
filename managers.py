@@ -291,11 +291,11 @@ class UserStateManager:
             # 标记为脏
             async with self.dirty_lock:
                 self.dirty_keys.add(user_key)
-                
-                # 检查脏键数量限制
-                if len(self.dirty_keys) >= self.config.max_dirty_keys:
-                    logger.info(f"脏键达到限制 ({len(self.dirty_keys)})，触发强制保存")
-                    await self.force_save()
+                dirty_count = len(self.dirty_keys)
+
+            if dirty_count >= self.config.max_dirty_keys:
+                logger.info(f"脏键达到限制 ({dirty_count})，触发强制保存")
+                await self.force_save()
             
             # 更新反向索引
             if '_' in user_key:
@@ -321,42 +321,41 @@ class UserStateManager:
         if not dirty_keys:
             return
         
-        # 收集需要保存的状态
         states_to_save = {}
-        failed_keys = []
-        
-        for user_key in dirty_keys:
-            try:
-                state = await self.cache.get(f"state_{user_key}")
-                if state is not None:
-                    states_to_save[user_key] = state
-                else:
-                    logger.warning(f"脏键 {user_key} 不在缓存中")
-            except Exception as e:
-                logger.error(f"获取脏键状态失败 {user_key}: {e}")
-                failed_keys.append(user_key)
-        
-        if states_to_save:
-            try:
+        retry_keys = dirty_keys.copy()
+        try:
+            for user_key in dirty_keys:
+                try:
+                    state = await self.cache.get(f"state_{user_key}")
+                    if state is not None:
+                        states_to_save[user_key] = state
+                    else:
+                        logger.warning(f"脏键 {user_key} 不在缓存中")
+                        retry_keys.discard(user_key)
+                except Exception as e:
+                    logger.warning(f"获取脏键状态失败，将重试 {user_key}: {e}")
+                    self.stats['errors'] += 1
+
+            if states_to_save:
                 start_time = time.time()
                 await self.repository.save_updated_user_states_only(states_to_save)
+                retry_keys.difference_update(states_to_save)
                 save_time = time.time() - start_time
-                
+
                 self.last_save_time = time.time()
                 self.save_count += 1
                 self.stats['state_saves'] += len(states_to_save)
-                
+
                 logger.info(f"保存了 {len(states_to_save)} 个更新的用户状态，耗时 {save_time:.3f}s")
-                
-            except Exception as e:
-                logger.error(f"保存用户状态失败: {e}")
-                self.stats['errors'] += 1
-                # 把失败的键加回脏键集合
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            logger.warning(f"保存用户状态失败，将重试: {e}")
+            self.stats['errors'] += 1
+        finally:
+            if retry_keys:
                 async with self.dirty_lock:
-                    self.dirty_keys.update(dirty_keys)
-        
-        if failed_keys:
-            logger.error(f"{len(failed_keys)} 个键保存失败")
+                    self.dirty_keys.update(retry_keys)
     
     def resolve_user_key(self, user_input: str, session_based: bool) -> str:
         """解析用户标识符"""
@@ -444,7 +443,7 @@ class RankingManager:
     
     def __init__(self, user_manager: UserStateManager):
         self.user_manager = user_manager
-        self.cache = ShardedTTLCache(max_size=20, default_ttl=120)  # 短缓存
+        self.cache = ShardedTTLCache(max_size=20, shard_count=1, default_ttl=120)
         
         # 缓存预热标记
         self._last_cache_warm = 0
@@ -455,7 +454,7 @@ class RankingManager:
         
         # 尝试缓存
         cached = await self.cache.get(cache_key)
-        if cached:
+        if cached is not None:
             return cached
         
         # 计算排行榜
@@ -481,9 +480,6 @@ class RankingManager:
                 except (AttributeError, TypeError) as e:
                     logger.error(f"用户 {user_key} 数据格式错误: {e}")
                     continue
-            
-            if not averages:
-                return []
             
             # 排序
             averages.sort(key=lambda x: x[1], reverse=reverse)
@@ -540,11 +536,10 @@ class RankingManager:
             return
         
         try:
-            # 预热常用排行榜
-            common_limits = [5, 10, 20]
-            for limit in common_limits:
-                for reverse in [True, False]:
-                    await self.get_enhanced_ranking(limit, reverse)
+            for reverse in (True, False):
+                entries = await self.get_enhanced_ranking(20, reverse)
+                for limit in (5, 10):
+                    await self.cache.set(f"ranking_{limit}_{reverse}", entries[:limit])
             
             self._last_cache_warm = current_time
             logger.info("排行榜缓存预热完成")

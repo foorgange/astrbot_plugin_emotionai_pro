@@ -25,7 +25,7 @@ import tests.astrbot_stub  # noqa: F401
 import tests.bootstrap  # noqa: F401
 
 import emotionai_pro.cache as cache_mod  # noqa: E402
-from emotionai_pro.cache import ShardedTTLCache  # noqa: E402
+from emotionai_pro.cache import LRUCacheShard, ShardedTTLCache  # noqa: E402
 
 WARN_MARK = "已降级到备用哈希实现"
 
@@ -305,6 +305,234 @@ class TestKeyCoercion(_CacheCase):
         self.assertEqual(
             ShardedTTLCache._to_bytes(Nasty()), b"<unencodable-key>"
         )
+
+
+class TestShardMemoryAccounting(unittest.TestCase):
+    def test_memory_eviction_counts_incoming_size_and_keeps_lru_order(self):
+        async def body():
+            shard = LRUCacheShard()
+            shard.max_memory_bytes = 1000
+            for key in ("a", "b", "c"):
+                await shard.set(key, "x" * 199)
+            self.assertEqual(shard.total_size, 600)
+            self.assertEqual(await shard.get("a"), "x" * 199)
+
+            await shard.set("d", "x" * 599)
+
+            self.assertEqual(list(shard.cache), ["a", "d"])
+            self.assertEqual(shard.get_memory_info()["total_bytes"], 800)
+            self.assertEqual(shard.get_stats().eviction_count, 2)
+            self.assertIsNone(await shard.get("b"))
+            self.assertIsNone(await shard.get("c"))
+            self.assertEqual(await shard.get("d"), "x" * 599)
+
+        _run(body())
+
+    def test_single_item_between_recovery_target_and_budget_is_cached(self):
+        async def body():
+            for size in (900, 1000):
+                with self.subTest(size=size):
+                    shard = LRUCacheShard()
+                    shard.max_memory_bytes = 1000
+                    await shard.set("a", "v")
+                    await shard.set("b", "v")
+                    await shard.set("c", "x" * (size - 1))
+
+                    self.assertEqual(list(shard.cache), ["c"])
+                    self.assertEqual(shard.total_size, size)
+                    self.assertEqual(shard.get_stats().eviction_count, 2)
+                    self.assertEqual(await shard.get("c"), "x" * (size - 1))
+
+        _run(body())
+
+    def test_oversized_item_does_not_evict_existing_entries(self):
+        async def body():
+            shard = LRUCacheShard(max_size=2)
+            shard.max_memory_bytes = 250
+            await shard.set("a", "v")
+            await shard.set("b", "v")
+            await shard.set("c", "x" * 300)
+
+            self.assertIsNone(await shard.get("c"))
+            self.assertEqual(list(shard.cache), ["a", "b"])
+            self.assertEqual(shard.total_size, 200)
+            self.assertEqual(shard.get_stats().eviction_count, 0)
+            self.assertEqual(await shard.get("a"), "v")
+            self.assertEqual(await shard.get("b"), "v")
+
+        _run(body())
+
+    def test_oversized_overwrite_removes_old_value_without_other_evictions(self):
+        async def body():
+            shard = LRUCacheShard(max_size=2)
+            shard.max_memory_bytes = 250
+            await shard.set("a", "old")
+            await shard.set("b", "keep")
+            await shard.set("a", "x" * 300)
+
+            self.assertIsNone(await shard.get("a"))
+            self.assertEqual(await shard.get("b"), "keep")
+            self.assertEqual(shard.total_size, 100)
+            self.assertEqual(shard.get_stats().total_entries, 1)
+            self.assertEqual(shard.get_stats().eviction_count, 0)
+
+        _run(body())
+
+    def _check_mutated_value_path(self, operation):
+        async def body():
+            for value_type in (dict, list):
+                for mutation in ("grow", "shrink"):
+                    with self.subTest(value_type=value_type.__name__, mutation=mutation):
+                        text = "x" * 200
+                        value = {"text": text} if value_type is dict else [text]
+                        shard = LRUCacheShard()
+                        with patch.object(cache_mod.time, "time", return_value=1000) as clock:
+                            await shard.set("mutable", value, ttl=10)
+                            snapshot_size = shard.total_size
+                            await shard.set("keep", "v", ttl=60)
+                            if mutation == "shrink":
+                                value.clear()
+                            elif value_type is dict:
+                                value["text"] = "x" * 2000
+                            else:
+                                value.append("x" * 2000)
+                            self.assertIs(await shard.get("mutable"), value)
+                            self.assertEqual(await shard.get("keep"), "v")
+
+                            expected_size = 100
+                            expected_evictions = 0
+                            if operation == "delete":
+                                self.assertTrue(await shard.delete("mutable"))
+                                self.assertFalse(await shard.delete("mutable"))
+                            elif operation == "get_expired":
+                                clock.return_value = 1010
+                                self.assertIsNone(await shard.get("mutable"))
+                            elif operation == "cleanup_expired":
+                                clock.return_value = 1010
+                                self.assertEqual(
+                                    await shard.cleanup_expired(), (1, snapshot_size)
+                                )
+                            elif operation in ("count_eviction", "memory_eviction"):
+                                if operation == "count_eviction":
+                                    shard.max_size = 2
+                                else:
+                                    shard.max_memory_bytes = snapshot_size + 100
+                                await shard.set("new", "v")
+                                expected_size = 200
+                                expected_evictions = 1
+                            elif operation == "overwrite":
+                                await shard.set("mutable", "replacement")
+                                self.assertEqual(await shard.get("mutable"), "replacement")
+                                expected_size = 200
+                            elif operation == "oversized_overwrite":
+                                shard.max_memory_bytes = snapshot_size + 100
+                                await shard.set("mutable", "x" * shard.max_memory_bytes)
+
+                            self.assertEqual(shard.get_memory_info()["total_bytes"], expected_size)
+                            self.assertEqual(shard.get_stats().eviction_count, expected_evictions)
+                            self.assertEqual(await shard.get("keep"), "v")
+                            if operation != "overwrite":
+                                self.assertIsNone(await shard.get("mutable"))
+                            if operation in ("count_eviction", "memory_eviction"):
+                                self.assertEqual(await shard.get("new"), "v")
+                            for key in list(shard.cache):
+                                self.assertTrue(await shard.delete(key))
+                            self.assertEqual(shard.total_size, 0)
+
+        _run(body())
+
+    def test_mutated_value_delete_uses_size_snapshot(self):
+        self._check_mutated_value_path("delete")
+
+    def test_mutated_value_expired_get_uses_size_snapshot(self):
+        self._check_mutated_value_path("get_expired")
+
+    def test_mutated_value_cleanup_reports_size_snapshot(self):
+        self._check_mutated_value_path("cleanup_expired")
+
+    def test_mutated_value_count_eviction_uses_size_snapshot(self):
+        self._check_mutated_value_path("count_eviction")
+
+    def test_mutated_value_memory_eviction_uses_size_snapshot(self):
+        self._check_mutated_value_path("memory_eviction")
+
+    def test_mutated_value_overwrite_uses_size_snapshot(self):
+        self._check_mutated_value_path("overwrite")
+
+    def test_mutated_value_oversized_overwrite_uses_size_snapshot(self):
+        self._check_mutated_value_path("oversized_overwrite")
+
+
+class TestTTLAndAccessPattern(_CacheCase):
+    shard_count = 1
+
+    def test_none_ttl_uses_default(self):
+        async def body(c):
+            with patch.object(cache_mod.time, "time", return_value=1000) as clock:
+                await c.set("key", "value", ttl=None)
+                self.assertEqual(await c.get("key"), "value")
+                clock.return_value = 1059
+                self.assertEqual(await c.get("key"), "value")
+                clock.return_value = 1060
+                self.assertIsNone(await c.get("key"))
+            self.assertEqual((await c.get_stats())["memory_usage"]["total_bytes"], 0)
+
+        self._with_cache(body)
+
+    def test_zero_ttl_expires_immediately(self):
+        async def body(c):
+            with patch.object(cache_mod.time, "time", return_value=1000):
+                await c.set("key", "old")
+                await c.set("key", "new", ttl=0)
+                self.assertIsNone(await c.get("key"))
+            self.assertEqual((await c.get_stats())["memory_usage"]["total_bytes"], 0)
+
+        self._with_cache(body)
+
+    def test_negative_ttl_expires_immediately(self):
+        async def body(c):
+            with patch.object(cache_mod.time, "time", return_value=1000):
+                await c.set("key", "value", ttl=-1)
+                self.assertIsNone(await c.get("key"))
+            self.assertEqual((await c.get_stats())["memory_usage"]["total_bytes"], 0)
+
+        self._with_cache(body)
+
+    def test_existing_hot_key_keeps_count_and_other_keys_at_capacity(self):
+        for key in ("a", "b"):
+            with self.subTest(key=key):
+                async def body(c):
+                    c._pattern_limit = 2
+                    await c.set("a", "value")
+                    await c.set("b", "value")
+                    for _ in range(3):
+                        self.assertEqual(await c.get(key), "value")
+
+                    stats = await c.get_stats()
+                    counts = {item["key"]: item["access_count"] for item in stats["hot_keys"]}
+                    self.assertEqual(counts, {"a": 4 if key == "a" else 1,
+                                              "b": 4 if key == "b" else 1})
+                    self.assertEqual(stats["access_pattern_size"], 2)
+
+                self._with_cache(body)
+
+    def test_new_hot_key_evicts_only_oldest_record_at_capacity(self):
+        async def body(c):
+            c._pattern_limit = 2
+            await c.set("a", "value")
+            await c.set("b", "value")
+            await c.get("b")
+            await c.set("c", "value")
+
+            stats = await c.get_stats()
+            self.assertEqual(stats["hot_keys"], [
+                {"key": "b", "access_count": 2},
+                {"key": "c", "access_count": 1},
+            ])
+            self.assertEqual(stats["access_pattern_size"], 2)
+            self.assertEqual(stats["total_entries"], 3)
+
+        self._with_cache(body)
 
 
 if __name__ == "__main__":

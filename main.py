@@ -3,6 +3,7 @@ import re
 import time
 import inspect
 import asyncio
+from collections import OrderedDict
 from typing import Dict, Any, Optional, Tuple
 
 from pydantic import ValidationError
@@ -59,12 +60,20 @@ _CLEAN_CONTEXT_INTRO = (
 # 提成模块常量是为了让测试能缩短它，不必真等 3 秒。
 _EMOTION_SHUTDOWN_GRACE = 3.0
 
+# 调试快照按用户保留的条数上限（仅内存，重启即清）
+_DEBUG_SNAPSHOT_LIMIT = 32
+_DEBUG_NUMERIC_KEYS = (
+    "favor", "intimacy",
+    "joy", "trust", "fear", "surprise",
+    "sadness", "disgust", "anger", "anticipation",
+)
+
 # 流式模式下「状态面板」的暂存键（v4.1.13）。
 # on_llm_response 里追加到 completion_text 的状态面板会被 respond stage
 # 丢弃（STREAMING_FINISH 不发送），故改由流式净化器在流尾部读出并追加。
 _STATUS_PANEL_EXTRA_KEY = "_emotionai_status_panel"
 
-@register("EmotionAI Pro", "融合优化版", "好感度驱动的记忆、态度与心情系统", "4.3.3")
+@register("EmotionAI Pro", "融合优化版", "好感度驱动的记忆、态度与心情系统", "4.4.0")
 class EmotionAIProPlugin(Star):
     def __init__(self, context: Context, config: AstrBotConfig):
         super().__init__(context)
@@ -835,7 +844,99 @@ class EmotionAIProPlugin(Star):
             await self.cache.delete(f"state_{user_key}")
         except Exception as e:
             logger.warning(f"状态缓存失效失败: {e}")
-        
+
+    # ==================== 调试快照 ====================
+    # 仅保存在内存中，供 /调试事件 与 /调试记忆 查看；按用户保留有限条数，
+    # 不落盘，重启即清空。
+    def _remember_debug_snapshot(
+        self, name: str, user_key: str, payload: Dict[str, Any]
+    ) -> None:
+        store = getattr(self, name, None)
+        if not isinstance(store, OrderedDict):
+            store = OrderedDict()
+            setattr(self, name, store)
+        store[user_key] = payload
+        store.move_to_end(user_key)
+        while len(store) > _DEBUG_SNAPSHOT_LIMIT:
+            store.popitem(last=False)
+
+    def get_debug_injection_snapshot(
+        self, user_key: str
+    ) -> Optional[Dict[str, Any]]:
+        """返回该用户最近一次真实 LLM 请求的注入快照。"""
+        store = getattr(self, "_debug_injections", None)
+        return store.get(user_key) if isinstance(store, dict) else None
+
+    def get_debug_update_snapshot(
+        self, user_key: str
+    ) -> Optional[Dict[str, Any]]:
+        """返回该用户最近一次情感分析的来源与记忆写入结果。"""
+        store = getattr(self, "_debug_last_updates", None)
+        return store.get(user_key) if isinstance(store, dict) else None
+
+    def get_debug_decision_snapshot(
+        self, user_key: str
+    ) -> Optional[Dict[str, Any]]:
+        """返回该用户最近一次情绪更新判定（是否触发、原因、是否跳过）。"""
+        store = getattr(self, "_debug_decisions", None)
+        return store.get(user_key) if isinstance(store, dict) else None
+
+    def _record_debug_decision(
+        self,
+        user_key: str,
+        needs_update: bool,
+        reason: str,
+        state: EnhancedEmotionalState,
+    ) -> None:
+        config = getattr(self, "config", None)
+        self._remember_debug_snapshot("_debug_decisions", user_key, {
+            "at": time.time(),
+            "needs_update": bool(needs_update),
+            "reason": str(reason or ""),
+            "force_counter": int(getattr(state, "force_update_counter", 0) or 0),
+            "smart_update_enabled": bool(
+                getattr(config, "enable_smart_update", True)
+            ),
+            "secondary_llm_enabled": bool(
+                getattr(config, "enable_secondary_llm", True)
+            ),
+        })
+
+    @staticmethod
+    def _numeric_state_snapshot(state: EnhancedEmotionalState) -> Dict[str, int]:
+        """提取状态中的数值字段（用于计算本轮实际变化）。"""
+        emotions = getattr(state, "emotions", None)
+        values: Dict[str, int] = {}
+        for key in _DEBUG_NUMERIC_KEYS:
+            if key in ("favor", "intimacy"):
+                values[key] = int(getattr(state, key, 0) or 0)
+            else:
+                values[key] = int(getattr(emotions, key, 0) or 0)
+        return values
+
+    def _record_debug_update(
+        self,
+        user_key: str,
+        updates: Dict[str, Any],
+        significance: int,
+        before: Dict[str, int],
+        after: Dict[str, int],
+        memory_result: Any,
+    ) -> None:
+        changes = {
+            key: after[key] - before[key]
+            for key in _DEBUG_NUMERIC_KEYS
+            if after.get(key, 0) != before.get(key, 0)
+        }
+        self._remember_debug_snapshot("_debug_last_updates", user_key, {
+            "at": time.time(),
+            "source": str(updates.get("source") or "unknown"),
+            "llm_available": bool(updates.get("llm_available", False)),
+            "significance": significance,
+            "changes": changes,
+            "memory": memory_result if isinstance(memory_result, dict) else None,
+        })
+
     def _format_emotional_state(self, state: EnhancedEmotionalState) -> str:
         """格式化情感状态显示（优化版本）"""
         if self.config.global_privacy_level == PrivacyLevel.FULL_SECRET:
@@ -1019,23 +1120,34 @@ class EmotionAIProPlugin(Star):
 
         # v4.1.0：会话边界上下文保鲜（跨会话不继承旧话题，
         # 详见 _apply_context_freshness 注释）
+        context_before = len(getattr(req, "contexts", None) or [])
         self._apply_context_freshness(event, req, state)
+        context_after_freshness = len(getattr(req, "contexts", None) or [])
 
         # v4.2.1：清洗旧版本落盘在会话历史里的 AI 身份断言。
         # 必须放在保鲜之后：保鲜若已清空 contexts，这里自然无事可做；
         # 否则只改本轮请求，_restore_full_context 会在落盘前还原原文。
-        self._sanitize_legacy_context_identity(event, req)
+        sanitized_count = self._sanitize_legacy_context_identity(event, req)
 
         # v4.1.7：图片格式守卫。必须在保鲜之后：保鲜快照的永远是
         # 未经滤染的原始上下文（数据库记录完好），过滤只作用于
         # 本轮请求可见的内容。
+        image_count_before = len(getattr(req, "image_urls", None) or [])
         self._filter_unsupported_images(event, req)
+        image_count_after = len(getattr(req, "image_urls", None) or [])
 
         # v4.2.0：先刷新关系阶段快照，再构建“关系基线 + 具体记忆 +
         # 心情倾向”的融合上下文。所有动态内容仍然只进尾部
         # extra_user_content_parts，不碰 system_prompt / req.contexts。
         stage_info = self._refresh_stage_snapshot(state)
-        memory_context = await self._build_memory_context(event, state)
+        # 会话历史被保鲜裁剪或本来就是空上下文时，补一段短期记忆回顾，
+        # 避免 bot 在长间隔/新会话后“失忆”；有正常历史时不重复注入。
+        include_recent = bool(context_before - context_after_freshness) or not (
+            getattr(req, "contexts", None) or []
+        )
+        memory_context = await self._build_memory_context(
+            event, state, include_recent=include_recent
+        )
 
         # 构建融合的情感上下文
         emotional_context = self._build_enhanced_context(
@@ -1046,15 +1158,37 @@ class EmotionAIProPlugin(Star):
         # dump_messages_with_checkpoints 会过滤 _no_save part；提供商侧
         # 仍能正常看到内容，因此不会污染会话历史，也不改变前缀。
         mark_temp = getattr(part, "mark_as_temp", None)
+        temp_marked = False
         if callable(mark_temp):
             mark_temp()
+            temp_marked = True
         else:
             # 兼容没有 mark_as_temp() 的旧框架；dump 侧仍按 _no_save 过滤。
             try:
                 setattr(part, "_no_save", True)
+                temp_marked = True
             except Exception:
                 pass
         req.extra_user_content_parts.append(part)
+
+        # 记录本轮真实注入快照，供管理员 /调试事件 核对（只存内存）。
+        trigger_source = getattr(event, "source", "")
+        self._remember_debug_snapshot("_debug_injections", user_key, {
+            "at": time.time(),
+            "umo": str(getattr(event, "unified_msg_origin", "") or ""),
+            "message": self._log_excerpt(self._get_message_text(event), 60),
+            "trigger_source": (
+                trigger_source if isinstance(trigger_source, str) else ""
+            ),
+            "text": emotional_context,
+            "context_before": context_before,
+            "context_after": len(getattr(req, "contexts", None) or []),
+            "freshness_trimmed": max(0, context_before - context_after_freshness),
+            "legacy_sanitized": sanitized_count,
+            "images_removed": max(0, image_count_before - image_count_after),
+            "parts_replaced": bool(event.get_extra(self._CONTEXT_REPLACE_KEY)),
+            "temp_marked": temp_marked,
+        })
 
         # 流式输出净化：控制标记的过滤必须下沉到生成器层
         # 原因：流式模式下 ResultDecorateStage 被整体跳过，
@@ -1491,12 +1625,16 @@ class EmotionAIProPlugin(Star):
             return None
 
     async def _build_memory_context(self, event: AstrMessageEvent,
-                                    state: EnhancedEmotionalState) -> str:
+                                    state: EnhancedEmotionalState,
+                                    query: Optional[str] = None,
+                                    record_recall: bool = True,
+                                    include_recent: bool = False) -> str:
         """构建“长期关系统计 + 好感度驱动具体记忆”的注入文本。"""
         memory = getattr(self, "memory_system", None)
         if memory is None:
             return "【长期关系发展轨迹】\n暂无长期互动记录\n"
 
+        text: Optional[str] = None
         use_recall = bool(getattr(self.config, "enable_memory_recall", True))
         builder = getattr(memory, "build_memory_context", None)
         if use_recall and inspect.iscoroutinefunction(builder):
@@ -1507,31 +1645,69 @@ class EmotionAIProPlugin(Star):
                     if bool(getattr(self.config, "mood_memory_bias", True))
                     else 0
                 )
-                return await builder(
-                    user_key=state.user_key,
-                    query=self._get_message_text(event),
-                    favor=state.favor,
-                    intimacy=state.intimacy,
-                    mood_valence=mood_bias,
-                    max_items=getattr(self.config, "memory_recall_max_items", 6),
-                    enabled=True,
-                )
+                query_text = self._get_message_text(event) if query is None else query
+                kwargs = {
+                    "user_key": state.user_key,
+                    "query": query_text,
+                    "favor": state.favor,
+                    "intimacy": state.intimacy,
+                    "mood_valence": mood_bias,
+                    "max_items": getattr(self.config, "memory_recall_max_items", 6),
+                    "enabled": True,
+                }
+                if record_recall is False:
+                    # 仅调试预览传 False；生产路径保持原调用签名兼容。
+                    kwargs["record_recall"] = False
+                text = await builder(**kwargs)
             except Exception as e:
                 logger.warning(f"记忆召回失败，回退到关系统计: {e}")
 
-        # 即使关闭具体记忆召回，也要先加载关系统计，避免重启后第一轮
-        # 读到空记忆。
-        ensure_loaded = getattr(memory, "ensure_loaded", None)
-        if inspect.iscoroutinefunction(ensure_loaded):
+        if text is None:
+            # 即使关闭具体记忆召回，也要先加载关系统计，避免重启后第一轮
+            # 读到空记忆。
+            ensure_loaded = getattr(memory, "ensure_loaded", None)
+            if inspect.iscoroutinefunction(ensure_loaded):
+                try:
+                    await ensure_loaded()
+                except Exception as e:
+                    logger.warning(f"加载长期记忆失败: {e}")
             try:
-                await ensure_loaded()
+                text = memory.get_relationship_context(state.user_key)
             except Exception as e:
-                logger.warning(f"加载长期记忆失败: {e}")
+                logger.warning(f"获取关系上下文失败: {e}")
+                text = "暂无长期互动记录"
+
+        if include_recent:
+            text = await self._append_recent_memory_context(
+                memory, state.user_key, text
+            )
+        return text
+
+    async def _append_recent_memory_context(
+        self, memory: Any, user_key: str, base_text: str
+    ) -> str:
+        """会话上下文被裁剪/为空时，追加短期记忆回顾（去重，不破坏前缀）。"""
+        builder = getattr(memory, "build_short_term_context", None)
+        if not inspect.iscoroutinefunction(builder):
+            return base_text
         try:
-            return memory.get_relationship_context(state.user_key)
+            recent = await builder(user_key, limit=3)
         except Exception as e:
-            logger.warning(f"获取关系上下文失败: {e}")
-            return "暂无长期互动记录"
+            logger.warning(f"构建最近互动回顾失败: {e}")
+            return base_text
+        if not recent:
+            return base_text
+        extra_lines = [
+            line for line in str(recent).splitlines()
+            if line and not line.startswith("【") and line not in base_text
+        ]
+        if not extra_lines:
+            return base_text
+        block = (
+            "【最近互动回顾（保持对话连续性，仅供参考）】\n"
+            + "\n".join(extra_lines)
+        )
+        return f"{base_text.rstrip()}\n{block}\n"
 
     def _build_enhanced_context(self, state: EnhancedEmotionalState,
                                 memory_context: Optional[str] = None,
@@ -1731,6 +1907,15 @@ class EmotionAIProPlugin(Star):
 
         logger.info(f"[DEBUG] 是否需要更新: {needs_update}, 原因: {update_reason}")
 
+        decision_reason = update_reason
+        if not needs_update and not decision_reason:
+            decision_reason = (
+                "智能更新已关闭"
+                if not getattr(self.config, "enable_smart_update", True)
+                else "未达到更新条件"
+            )
+        self._record_debug_decision(user_key, needs_update, decision_reason, state)
+
         # 全局心情演进（轻量信号）：每条对话都执行，实时响应他人话语。
         # 纯本地关键词/语气计算，微秒级，保持同步执行。
         mood_signal = compute_mood_signal(user_message)
@@ -1773,6 +1958,7 @@ class EmotionAIProPlugin(Star):
             self._spawn_emotion_update(
                 user_key, user_message, original_text, state,
                 getattr(event, "unified_msg_origin", None),
+                reason=update_reason,
             )
 
         logger.info(f"[DEBUG] ==== 智能情感更新完成（分析已转后台） ====")
@@ -1784,6 +1970,7 @@ class EmotionAIProPlugin(Star):
         original_text: str,
         state: EnhancedEmotionalState,
         umo: Optional[str],
+        reason: str = "",
     ) -> None:
         """把耗时的情感分析放入后台任务。
 
@@ -1794,6 +1981,12 @@ class EmotionAIProPlugin(Star):
         """
         running = self._emotion_update_tasks.get(user_key)
         if running is not None and not running.done():
+            self._record_debug_decision(
+                user_key, True, reason or "触发情感更新", state
+            )
+            decision = self.get_debug_decision_snapshot(user_key)
+            if isinstance(decision, dict):
+                decision["skipped"] = "上一轮分析仍在进行，本轮跳过"
             logger.info(f"情感更新: {user_key} 上一轮分析仍在进行，跳过本轮后台分析")
             return
 
@@ -1823,15 +2016,21 @@ class EmotionAIProPlugin(Star):
             )
 
             if expert_updates:
+                state_before = self._numeric_state_snapshot(state)
                 self._apply_expert_updates(state, expert_updates)
+                state_after = self._numeric_state_snapshot(state)
 
                 # 计算情感意义并记录到记忆系统
                 emotional_significance = self._calculate_emotional_significance(expert_updates)
-                await self.memory_system.add_interaction(
+                memory_result = await self.memory_system.add_interaction(
                     user_key, user_message, original_text, emotional_significance,
                     emotional_changes=expert_updates,
                     favor=state.favor,
                     intimacy=state.intimacy,
+                )
+                self._record_debug_update(
+                    user_key, expert_updates, emotional_significance,
+                    state_before, state_after, memory_result,
                 )
 
                 # 重置强制更新计数器
@@ -1851,6 +2050,11 @@ class EmotionAIProPlugin(Star):
                     llm_reason=expert_updates.get("mood_reason", ""),
                 )
             else:
+                self._remember_debug_snapshot("_debug_last_updates", user_key, {
+                    "at": time.time(),
+                    "source": "empty",
+                    "llm_available": False,
+                })
                 logger.warning(f"[DEBUG] 情感分析返回空结果")
 
             # v4.2.0：数值变化后立即刷新阶段，供下一轮提示词 / 记忆召回
@@ -1864,6 +2068,12 @@ class EmotionAIProPlugin(Star):
             logger.info(f"情感更新后台任务被取消: {user_key}")
             raise
         except Exception as e:
+            self._remember_debug_snapshot("_debug_last_updates", user_key, {
+                "at": time.time(),
+                "source": "error",
+                "llm_available": False,
+                "error": str(e)[:120],
+            })
             logger.error(f"情感更新处理失败: {e}")
 
     def _apply_expert_updates(self, state: EnhancedEmotionalState, updates: Dict[str, Any]):
@@ -2165,15 +2375,15 @@ class EmotionAIProPlugin(Star):
     # ==================== 调试命令 ====================
 
     @filter.command("调试事件", priority=5)
-    async def debug_event(self, event: AstrMessageEvent):
-        """调试事件结构"""
-        async for result in self.debug_commands.debug_event(event):
+    async def debug_event(self, event: AstrMessageEvent, user_input: str = ""):
+        """查看最近一次请求摘要（管理员可查看完整注入快照与他人数据）"""
+        async for result in self.debug_commands.debug_event(event, user_input):
             yield result
 
     @filter.command("调试记忆", priority=5)
-    async def debug_memory(self, event: AstrMessageEvent):
-        """调试记忆系统"""
-        async for result in self.debug_commands.debug_memory(event):
+    async def debug_memory(self, event: AstrMessageEvent, user_input: str = ""):
+        """查看记忆与状态摘要（管理员可查看完整调试信息与他人数据）"""
+        async for result in self.debug_commands.debug_memory(event, user_input):
             yield result
 
     @filter.command("修复互动统计", priority=5)
@@ -2321,6 +2531,7 @@ class EmotionAIProPlugin(Star):
 
             # 保存记忆数据
             await self.memory_system._save_long_term_memory()
+            await self.memory_system._save_short_term_memory()
             
             logger.info("EmotionAI Pro 插件已安全关闭")
             

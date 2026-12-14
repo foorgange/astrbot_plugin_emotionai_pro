@@ -15,16 +15,19 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import AsyncMock, patch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import tests.bootstrap  # noqa: F401
 
-from emotionai_pro.models import EmotionalMetrics, TextDescriptions
+from emotionai_pro.models import EmotionalMetrics, EnhancedEmotionalState, TextDescriptions
+from emotionai_pro.config import PluginConfig
+from emotionai_pro.managers import RankingManager, UserStateManager
 from emotionai_pro.global_mood import (
     GlobalMood, apply_mood_update, compute_mood_signal, _MOOD_KEYWORD_MAP,
 )
 from emotionai_pro.cache import LRUCacheShard, ShardedTTLCache
-from emotionai_pro.storage import AtomicJSONStorage
+from emotionai_pro.storage import AtomicJSONStorage, UserStateRepository
 
 
 class TestBedEmotionMetricsOptimized(unittest.TestCase):
@@ -208,6 +211,227 @@ class TestCacheOptimized(unittest.TestCase):
             finally:
                 await cache.close()
         asyncio.run(run())
+
+
+class TestUserStateSaving(unittest.TestCase):
+    def _with_manager(self, body, **config):
+        async def run():
+            repository = AsyncMock()
+            manager = UserStateManager(repository, PluginConfig(**config))
+            try:
+                await body(manager, repository)
+            finally:
+                await manager.close()
+        asyncio.run(run())
+
+    def test_dirty_limit_flushes_without_deadlock(self):
+        async def body(manager, repository):
+            state = EnhancedEmotionalState(user_key="session_user")
+            await asyncio.wait_for(
+                manager.update_user_state(state.user_key, state), timeout=1
+            )
+            repository.save_updated_user_states_only.assert_awaited_once_with(
+                {state.user_key: state}
+            )
+            self.assertEqual(manager.dirty_keys, set())
+            self.assertEqual(manager.user_id_index["user"], state.user_key)
+        self._with_manager(body, max_dirty_keys=1)
+
+    def test_dirty_limit_persists_state_to_disk(self):
+        async def run():
+            with tempfile.TemporaryDirectory() as directory:
+                repository = UserStateRepository(Path(directory))
+                manager = UserStateManager(repository, PluginConfig(max_dirty_keys=1))
+                try:
+                    state = EnhancedEmotionalState(user_key="user")
+                    state.favor = 15
+                    await asyncio.wait_for(
+                        manager.update_user_state(state.user_key, state), timeout=2
+                    )
+                    reloaded = await UserStateRepository(Path(directory)).get_user_state(state.user_key)
+                    self.assertIsNotNone(reloaded)
+                    self.assertEqual(reloaded.favor, 15)
+                finally:
+                    await manager.close()
+        asyncio.run(run())
+
+    def test_close_retries_cancelled_auto_save(self):
+        async def body(manager, repository):
+            state = EnhancedEmotionalState(user_key="user")
+            await manager.update_user_state(state.user_key, state)
+            started = asyncio.Event()
+            never_finish = asyncio.Event()
+
+            async def save(states):
+                if repository.save_updated_user_states_only.await_count == 1:
+                    started.set()
+                    await never_finish.wait()
+
+            repository.save_updated_user_states_only.side_effect = save
+            await asyncio.wait_for(started.wait(), timeout=1)
+            await asyncio.wait_for(manager.close(), timeout=1)
+            self.assertEqual(repository.save_updated_user_states_only.await_count, 2)
+            self.assertEqual(manager.dirty_keys, set())
+            self.assertTrue(manager.auto_save_task.done())
+            self.assertTrue(manager.monitor_task.done())
+        self._with_manager(body, auto_save_interval=0)
+
+    def test_below_limit_defers_write_until_flush(self):
+        async def body(manager, repository):
+            state = EnhancedEmotionalState(user_key="user")
+            await manager.update_user_state(state.user_key, state)
+            repository.save_updated_user_states_only.assert_not_awaited()
+            await manager.force_save()
+            repository.save_updated_user_states_only.assert_awaited_once_with(
+                {state.user_key: state}
+            )
+            await manager.force_save()
+            self.assertEqual(repository.save_updated_user_states_only.await_count, 1)
+        self._with_manager(body)
+
+    def test_cancelled_save_restores_dirty_keys_and_propagates(self):
+        async def body(manager, repository):
+            state = EnhancedEmotionalState(user_key="user")
+            await manager.update_user_state(state.user_key, state)
+            repository.save_updated_user_states_only.side_effect = asyncio.CancelledError
+            with self.assertRaises(asyncio.CancelledError):
+                await manager.force_save()
+            self.assertEqual(manager.dirty_keys, {state.user_key})
+            self.assertEqual(manager.save_count, 0)
+            repository.save_updated_user_states_only.side_effect = None
+            await manager.force_save()
+            self.assertEqual(manager.dirty_keys, set())
+            self.assertEqual(manager.save_count, 1)
+        self._with_manager(body)
+
+    def test_cancelled_cache_read_restores_dirty_keys(self):
+        async def body(manager, repository):
+            state = EnhancedEmotionalState(user_key="user")
+            await manager.update_user_state(state.user_key, state)
+            with patch.object(manager.cache, "get", side_effect=asyncio.CancelledError):
+                with self.assertRaises(asyncio.CancelledError):
+                    await manager.force_save()
+            self.assertEqual(manager.dirty_keys, {state.user_key})
+            await manager.force_save()
+            repository.save_updated_user_states_only.assert_awaited_once_with(
+                {state.user_key: state}
+            )
+        self._with_manager(body)
+
+    def test_cache_read_failure_retries_only_failed_user(self):
+        async def body(manager, repository):
+            first = EnhancedEmotionalState(user_key="first")
+            second = EnhancedEmotionalState(user_key="second")
+            await manager.update_user_state(first.user_key, first)
+            await manager.update_user_state(second.user_key, second)
+            original_get = manager.cache.get
+
+            async def get(key):
+                if key == "state_first":
+                    raise OSError("temporary read failure")
+                return await original_get(key)
+
+            with patch.object(manager.cache, "get", side_effect=get):
+                await manager.force_save()
+            repository.save_updated_user_states_only.assert_awaited_once_with(
+                {second.user_key: second}
+            )
+            self.assertEqual(manager.dirty_keys, {first.user_key})
+            await manager.force_save()
+            repository.save_updated_user_states_only.assert_awaited_with(
+                {first.user_key: first}
+            )
+            self.assertEqual(manager.dirty_keys, set())
+        self._with_manager(body)
+
+    def test_save_failure_preserves_new_dirty_keys(self):
+        async def body(manager, repository):
+            first = EnhancedEmotionalState(user_key="first")
+            second = EnhancedEmotionalState(user_key="second")
+            await manager.update_user_state(first.user_key, first)
+
+            async def fail_after_update(states):
+                await manager.update_user_state(second.user_key, second)
+                raise OSError("temporary write failure")
+
+            repository.save_updated_user_states_only.side_effect = fail_after_update
+            await manager.force_save()
+            self.assertEqual(manager.dirty_keys, {first.user_key, second.user_key})
+            repository.save_updated_user_states_only.side_effect = None
+            await manager.force_save()
+            repository.save_updated_user_states_only.assert_awaited_with(
+                {first.user_key: first, second.user_key: second}
+            )
+            self.assertEqual(manager.dirty_keys, set())
+        self._with_manager(body)
+
+    def test_update_during_save_remains_dirty(self):
+        async def body(manager, repository):
+            state = EnhancedEmotionalState(user_key="user")
+            await manager.update_user_state(state.user_key, state)
+
+            async def update_during_save(states):
+                state.favor = 10
+                await manager.update_user_state(state.user_key, state)
+
+            repository.save_updated_user_states_only.side_effect = update_during_save
+            await manager.force_save()
+            self.assertEqual(manager.dirty_keys, {state.user_key})
+            repository.save_updated_user_states_only.side_effect = None
+            await manager.force_save()
+            self.assertEqual(manager.dirty_keys, set())
+        self._with_manager(body)
+
+
+class TestRankingWarmCache(unittest.TestCase):
+    def _with_ranking(self, body, states):
+        async def run():
+            user_manager = AsyncMock()
+            user_manager.repository.get_all_user_states.return_value = states
+            ranking = RankingManager(user_manager)
+            try:
+                await body(ranking, user_manager.repository)
+            finally:
+                await ranking.cache.close()
+        asyncio.run(run())
+
+    def test_warm_cache_reuses_largest_ranking(self):
+        states = {}
+        for i in range(25):
+            state = EnhancedEmotionalState(user_key=f"user_{i}")
+            state.favor = i // 2
+            state.intimacy = i % 3
+            state.stats.total_count = i
+            states[state.user_key] = state
+
+        async def body(ranking, repository):
+            expected = {}
+            for reverse in (True, False):
+                ordered = sorted(states.values(), key=lambda state: (
+                    (state.favor * 0.6 + state.intimacy * 0.4)
+                    * (1 + min(1.0, state.stats.total_count / 100.0) * 0.1)
+                ), reverse=reverse)
+                expected[reverse] = [state.user_key for state in ordered]
+            await ranking.warm_cache()
+            self.assertEqual(repository.get_all_user_states.await_count, 2)
+            for limit in (5, 10, 20):
+                for reverse in (True, False):
+                    entries = await ranking.get_enhanced_ranking(limit, reverse)
+                    self.assertEqual([entry.user_key for entry in entries], expected[reverse][:limit])
+                    self.assertEqual([entry.rank for entry in entries], list(range(1, limit + 1)))
+            await ranking.warm_cache()
+            self.assertEqual(repository.get_all_user_states.await_count, 2)
+        for hash_available in (True, False):
+            with self.subTest(hash_available=hash_available):
+                with patch("emotionai_pro.cache.XXHASH_AVAILABLE", hash_available):
+                    self._with_ranking(body, states)
+
+    def test_empty_ranking_is_cached(self):
+        async def body(ranking, repository):
+            self.assertEqual(await ranking.get_enhanced_ranking(), [])
+            self.assertEqual(await ranking.get_enhanced_ranking(), [])
+            repository.get_all_user_states.assert_awaited_once()
+        self._with_ranking(body, {})
 
 
 class TestStorageOptimized(unittest.TestCase):

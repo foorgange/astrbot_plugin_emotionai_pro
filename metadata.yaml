@@ -1,7 +1,7 @@
 name: astrbot_plugin_emotionai_pro
 display_name: EmotionAI Pro
 short_desc: 让 AI 拥有真实、渐进、可养成的情感与关系
-version: v4.3.3
+version: v4.4.0
 author: foorgange
 social_link: https://github.com/foorgange
 repo: https://github.com/foorgange/astrbot-plugin-emotionai_pro
@@ -56,7 +56,7 @@ help: |
   - 重置插件 - 清空所有数据
   - 清理初始用户 - 清理不活跃初始状态缓存
 
-  调试命令（管理员）:
-  - 调试事件 - 查看事件结构
-  - 调试记忆 - 查看用户记忆系统状态
-  - 修复互动统计 - 修复损坏的互动统计数据
+  调试命令:
+  - 调试事件 - 查看最近一次请求摘要（管理员可加用户ID查看完整注入快照）
+  - 调试记忆 - 查看自己的记忆与状态摘要（管理员可加用户ID查看完整调试信息）
+  - 修复互动统计 - 修复损坏的互动统计数据（管理员）

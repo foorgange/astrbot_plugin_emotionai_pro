@@ -4,6 +4,7 @@
 
 | 版本 | 主要变化 |
 |---|---|
+| v4.4.0 | 记忆机制升级：短期记忆持久化，上下文裁剪或新会话时补充近期互动回顾，重要事件改为持久化统计；调试命令支持普通用户脱敏查看本人数据、管理员查看完整快照与他人数据；缓存与排行榜性能优化；动态注入保持在消息尾部，不破坏前缀缓存 |
 | v4.3.3 | 更新日志迁移至独立 CHANGELOG.md，README 仅保留跳转入口 |
 | v4.3.2 | 同步情感分析 provider 改到工作线程执行，避免阻塞事件循环，并保留调用超时 |
 | v4.3.1 | 兼容 AstrBot 4.30：适配人格解析与新消息 API；修复请求期历史过滤污染会话记录 |
@@ -39,6 +40,7 @@
 
 | Version | Main changes |
 |---|---|
+| v4.4.0 | Memory mechanism upgrade: persistent short-term memory, a recent-interaction recap when context is trimmed or a conversation is new, and persisted important-event statistics; debug commands now give regular users sanitized access to their own data while admins can view full snapshots and other users' data; cache and leaderboard performance optimizations; dynamic injection stays at the message tail without breaking prefix caching |
 | v4.3.3 | Moved the full changelog to CHANGELOG.md; README now links to it |
 | v4.3.2 | Sentiment-analysis provider calls now run on a worker thread to avoid blocking the event loop, with call timeouts preserved |
 | v4.3.1 | Compatible with AstrBot 4.30: adapted persona parsing and the new message API; fixed request-time history filtering polluting session records |

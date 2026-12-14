@@ -9,6 +9,29 @@ from astrbot.api.event import AstrMessageEvent
 from .models import EnhancedEmotionalState
 from .config import PrivacyLevel
 from .global_mood import preview_time_decayed, MOOD_TIME_DECAY_UNIT
+from . import relationship_style
+from .memory import IMPORTANT_SIGNIFICANCE_THRESHOLD
+
+
+_DEBUG_UPDATE_SOURCE_LABELS = {
+    "llm_analysis": "专家 LLM",
+    "smart_fallback": "本地兜底（smart_fallback）",
+    "emergency_fallback": "紧急兜底（emergency_fallback）",
+    "empty": "分析返回空结果",
+    "error": "分析异常",
+}
+_DEBUG_CHANGE_LABELS = {
+    "favor": "好感",
+    "intimacy": "亲密",
+    "joy": "喜悦",
+    "trust": "信任",
+    "fear": "恐惧",
+    "surprise": "惊讶",
+    "sadness": "悲伤",
+    "disgust": "厌恶",
+    "anger": "愤怒",
+    "anticipation": "期待",
+}
 
 
 def markdown_hard_breaks(text: str) -> str:
@@ -629,11 +652,219 @@ class AdminCommandHandler(BaseCommandHandler):
 
 class DebugCommandHandler(BaseCommandHandler):
     """调试命令处理器"""
-    
+
     def __init__(self, plugin):
         super().__init__(plugin)
         self.memory_system = plugin.memory_system
-    
+
+    # ---------- 调试辅助 ----------
+
+    def _resolve_target_user(
+        self, event: AstrMessageEvent, user_input: str = ""
+    ) -> str:
+        target = (user_input or "").strip()
+        if not target:
+            return self.plugin._get_user_key(event)
+        return self._resolve_user_key(target)
+
+    def _resolve_debug_access(
+        self, event: AstrMessageEvent, user_input: str = ""
+    ) -> tuple[bool, str, str]:
+        """返回 (是否管理员, user_key, 拒绝信息)。
+
+        管理员可指定其他用户；普通用户只能查看自己的数据，显式传入他人标识
+        会被拒绝，传入自己的标识则归一化为自己的 user_key。
+        """
+        target = (user_input or "").strip()
+        if self._is_admin(event):
+            return True, self._resolve_target_user(event, target), ""
+        own_key = self.plugin._get_user_key(event)
+        if target and target not in (own_key, str(event.get_sender_id())):
+            return False, "", (
+                "【错误】只有管理员可以查看其他用户的调试信息\n"
+                "普通用户只能查看自己的数据，请直接发送「调试记忆」或「调试事件」。"
+            )
+        return False, own_key, ""
+
+    async def _load_state_readonly(self, user_key: str):
+        """只读加载状态：不创建新用户、不写缓存（调试命令无副作用）。"""
+        cache = getattr(self.user_manager, "cache", None)
+        if cache is not None:
+            try:
+                cached = await cache.get(f"state_{user_key}")
+                if cached is not None:
+                    return cached
+            except Exception:
+                pass
+        repository = getattr(self.user_manager, "repository", None)
+        if repository is not None:
+            try:
+                return await repository.get_user_state(user_key)
+            except Exception:
+                return None
+        getter = getattr(self.user_manager, "get_user_state", None)
+        if callable(getter):
+            return await getter(user_key)
+        return None
+
+    def _stage_info(self, state: EnhancedEmotionalState) -> dict:
+        manager = getattr(self.plugin, "weight_manager", None)
+        getter = getattr(manager, "get_stage_snapshot", None)
+        if not callable(getter):
+            return {}
+        try:
+            snapshot = getter(state)
+            return snapshot if isinstance(snapshot, dict) else {}
+        except Exception:
+            return {}
+
+    def _state_lines(self, state: EnhancedEmotionalState) -> list[str]:
+        stage = self._stage_info(state)
+        stage_name = stage.get("stage_name") or getattr(
+            state, "relationship_stage", "未知"
+        )
+        composite = float(
+            stage.get("composite_score", getattr(state, "stage_composite_score", 0.0))
+            or 0.0
+        )
+        progress = float(
+            stage.get("progress_to_next", getattr(state, "stage_progress", 0.0))
+            or 0.0
+        )
+        stats = getattr(state, "stats", None)
+        total = int(getattr(stats, "total_count", 0) or 0)
+        positive = int(getattr(stats, "positive_count", 0) or 0)
+        negative = int(getattr(stats, "negative_count", 0) or 0)
+        return [
+            "【状态】",
+            f"关系阶段：{stage_name}（综合分 {composite:.1f} · 进度 {progress:.1f}%）",
+            f"好感度：{state.favor} | 亲密度：{state.intimacy} | "
+            f"互动：{total} 次（正 {positive} / 负 {negative}）",
+        ]
+
+    async def _memory_stats_lines(
+        self, user_key: str, state: EnhancedEmotionalState
+    ) -> list[str]:
+        stats = await self.memory_system.get_user_memory_stats(user_key)
+        base = getattr(self.memory_system, "significance_threshold", 0)
+        try:
+            effective = relationship_style.effective_threshold(
+                int(base), state.favor, state.intimacy
+            )
+        except (TypeError, ValueError):
+            effective = base
+        avg = float(stats.get("avg_significance", 0.0) or 0.0)
+        important_threshold = getattr(
+            self.memory_system,
+            "important_significance_threshold",
+            IMPORTANT_SIGNIFICANCE_THRESHOLD,
+        )
+        return [
+            "【记忆统计】",
+            f"长期记忆：{stats.get('long_term_count', 0)} 条 · "
+            f"短期记忆：{stats.get('recent_count', 0)} 条",
+            f"重要事件：{stats.get('important_count', 0)} 个"
+            f"（意义≥{important_threshold}） · 平均意义：{avg:.1f}/10",
+            f"长期写入阈值：基础 {base} → 当前档位 {effective}"
+            "（负好感冲突事件再 -2）",
+        ]
+
+    def _last_update_lines(self, user_key: str) -> list[str]:
+        getter = getattr(self.plugin, "get_debug_update_snapshot", None)
+        update = getter(user_key) if callable(getter) else None
+        lines = ["【最近一次情感更新】"]
+        if not update:
+            lines.append("暂无记录（插件本次启动后尚未完成过情感分析）。")
+            return lines
+
+        stamp = update.get("at") or 0
+        source = str(update.get("source") or "unknown")
+        source_label = _DEBUG_UPDATE_SOURCE_LABELS.get(source, source)
+        llm_flag = "是" if update.get("llm_available") else "否"
+        lines.append(
+            f"时间：{time.strftime('%m-%d %H:%M:%S', time.localtime(stamp))}"
+            f"（{_format_relative_time(stamp)}）"
+        )
+        lines.append(f"来源：{source_label} · LLM 可用：{llm_flag}")
+
+        if source == "error":
+            lines.append(f"错误：{update.get('error') or '未知错误'}")
+            return lines
+
+        significance = update.get("significance")
+        memory = update.get("memory")
+        if significance is not None:
+            line = f"情感意义：{significance}/10"
+            if isinstance(memory, dict):
+                if memory.get("written"):
+                    line += f" → 已写入长期记忆（阈值 {memory.get('threshold', '?')}）"
+                else:
+                    line += f" → 未写入长期记忆（阈值 {memory.get('threshold', '?')}）"
+            else:
+                line += " → 记忆写入结果不可用"
+            lines.append(line)
+
+        changes = update.get("changes") or {}
+        parts = [
+            f"{_DEBUG_CHANGE_LABELS.get(key, key)} {value:+d}"
+            for key, value in changes.items()
+            if isinstance(value, int)
+        ]
+        lines.append("实际数值变化：" + ("，".join(parts) if parts else "无"))
+        return lines
+
+    def _last_decision_lines(self, user_key: str) -> list[str]:
+        getter = getattr(self.plugin, "get_debug_decision_snapshot", None)
+        decision = getter(user_key) if callable(getter) else None
+        lines = ["【最近一次更新判定】"]
+        if not decision:
+            lines.append("暂无记录（插件本次启动后尚未处理过对话更新判定）。")
+            return lines
+
+        stamp = decision.get("at") or 0
+        lines.append(
+            f"时间：{time.strftime('%m-%d %H:%M:%S', time.localtime(stamp))}"
+            f"（{_format_relative_time(stamp)}）"
+        )
+        reason = decision.get("reason") or "未达到更新条件"
+        if decision.get("skipped"):
+            lines.append(
+                f"判定：跳过 · 原因：{decision['skipped']}（触发原因：{reason}）"
+            )
+        elif decision.get("needs_update"):
+            lines.append(f"判定：触发 · 原因：{reason}")
+        else:
+            lines.append(f"判定：未触发 · 原因：{reason}")
+
+        details = []
+        force_counter = decision.get("force_counter")
+        if force_counter is not None:
+            details.append(f"强制更新计数：{force_counter}")
+        if decision.get("smart_update_enabled") is not None:
+            details.append(
+                "智能更新=" + ("开" if decision["smart_update_enabled"] else "关")
+            )
+        if decision.get("secondary_llm_enabled") is not None:
+            details.append(
+                "辅助LLM=" + ("开" if decision["secondary_llm_enabled"] else "关")
+            )
+        if details:
+            lines.append(" · ".join(details))
+        return lines
+
+    async def _build_injection_preview(
+        self, event: AstrMessageEvent, state: EnhancedEmotionalState
+    ) -> str:
+        """复用正式注入的 builder，按当前状态重建注入文本。"""
+        memory_context = await self.plugin._build_memory_context(
+            event, state, query="", record_recall=False
+        )
+        return self.plugin._build_enhanced_context(
+            state,
+            memory_context=memory_context,
+            stage_info=self._stage_info(state) or None,
+        )
+
     async def show_cache_stats(self, event: AstrMessageEvent) -> AsyncGenerator[Any, None]:
         """显示缓存统计信息 - 增强版本"""
         if not self._is_admin(event):
@@ -694,79 +925,269 @@ class DebugCommandHandler(BaseCommandHandler):
         
         event.stop_event()
     
-    async def debug_event(self, event: AstrMessageEvent) -> AsyncGenerator[Any, None]:
-        """调试事件结构"""
-        if not self._is_admin(event):
-            yield self._result(event, self._admin_denied_message(event))
+    def _debug_event_admin_lines(
+        self, user_key: str, snapshot: Any
+    ) -> list[str]:
+        lines = ["【最近一次 LLM 注入快照】", f"用户标识：{user_key}"]
+        if not snapshot:
+            lines.extend([
+                "",
+                "暂无记录：该用户尚未触发过 LLM 请求。",
+                "提示：先发送一条消息，或用「调试事件 <用户标识>」指定其他用户。",
+            ])
+            return lines
+
+        captured_at = snapshot.get("at") or 0
+        lines.append(
+            f"捕获时间：{time.strftime('%m-%d %H:%M:%S', time.localtime(captured_at))}"
+            f"（{_format_relative_time(captured_at)}）"
+        )
+        umo = snapshot.get("umo")
+        if umo:
+            lines.append(f"所属会话：{umo}")
+        message = snapshot.get("message")
+        if message:
+            lines.append(f"触发消息：{message}")
+        trigger_source = snapshot.get("trigger_source")
+        if trigger_source:
+            lines.append(f"触发来源：{trigger_source}")
+
+        context_before = snapshot.get("context_before", 0)
+        context_after = snapshot.get("context_after", context_before)
+        lines.append("")
+        lines.append("【请求处理】")
+        lines.append(f"上下文消息：{context_before} 条 → 发送 {context_after} 条")
+
+        trimmed = snapshot.get("freshness_trimmed", 0)
+        lines.append(
+            f"上下文保鲜：丢弃 {trimmed} 条旧历史（仅本轮）"
+            if trimmed else "上下文保鲜：未触发"
+        )
+        sanitized = snapshot.get("legacy_sanitized", 0)
+        lines.append(
+            f"旧人设清洗：清洗 {sanitized} 条（仅本轮）"
+            if sanitized else "旧人设清洗：未触发"
+        )
+        removed = snapshot.get("images_removed", 0)
+        image_notes = []
+        if removed:
+            image_notes.append(f"移除本回合图片 {removed} 张")
+        if snapshot.get("parts_replaced"):
+            image_notes.append("替换历史中的不支持图片")
+        lines.append("图片守卫：" + ("，".join(image_notes) if image_notes else "未触发"))
+        lines.append(
+            "临时标记：" + ("是（不写入会话历史）" if snapshot.get("temp_marked") else "否")
+        )
+        injected_text = str(snapshot.get("text") or "").strip()
+        lines.append(f"注入文本：{len(injected_text)} 字符")
+
+        lines.append("")
+        lines.append("【实际注入文本】")
+        lines.append(injected_text)
+        return lines
+
+    def _debug_event_user_lines(
+        self, user_key: str, snapshot: Any
+    ) -> list[str]:
+        """普通用户视图：只给请求摘要，不暴露注入原文与内部处理细节。"""
+        lines = ["【最近一次请求摘要】", f"用户标识：{user_key}"]
+        if not isinstance(snapshot, dict):
+            lines.extend([
+                "",
+                "暂无记录：尚未捕获到你的对话请求。",
+                "提示：先发送一条消息后再查看。",
+            ])
+            return lines
+
+        captured_at = snapshot.get("at") or 0
+        lines.append(
+            f"时间：{time.strftime('%m-%d %H:%M:%S', time.localtime(captured_at))}"
+            f"（{_format_relative_time(captured_at)}）"
+        )
+        message = snapshot.get("message")
+        if message:
+            lines.append(f"触发消息：{message}")
+
+        context_before = snapshot.get("context_before", 0)
+        context_after = snapshot.get("context_after", context_before)
+        lines.append("")
+        lines.append("【上下文】")
+        lines.append(f"对话上下文：{context_after} 条")
+        if snapshot.get("temp_marked"):
+            lines.append("情感参考：已附加（仅本次回复生效，不写入对话历史）")
+        else:
+            lines.append("情感参考：已附加")
+        return lines
+
+    async def debug_event(self, event: AstrMessageEvent, user_input: str = "") -> AsyncGenerator[Any, None]:
+        """查看最近一次请求摘要（管理员可查看完整注入快照与他人数据）"""
+        is_admin, user_key, denied = self._resolve_debug_access(event, user_input)
+        if denied:
+            yield self._result(event, denied)
             event.stop_event()
             return
-        
-        debug_info = [
-            "【事件调试信息】",
-            f"事件类型: {type(event).__name__}",
-            f"发送者ID: {event.get_sender_id()}",
-            f"角色: {getattr(event, 'role', '未知')}",
-        ]
-    
-        # 关键属性检查
-        key_attrs = ['message_str', 'message_obj']
-    
-        debug_info.append("\n【关键属性检查】")
-        for attr in key_attrs:
-            if hasattr(event, attr):
-                try:
-                    value = getattr(event, attr)
-                    debug_info.append(f"{attr}: {type(value)} = '{str(value)[:100]}'")
-                except Exception as e:
-                    debug_info.append(f"{attr}: 访问错误 - {e}")
-            else:
-                debug_info.append(f"{attr}: 不存在")
-    
-        # 测试消息提取
-        debug_info.append("\n【消息提取测试】")
-        test_result = self.plugin._get_message_text(event)
-        debug_info.append(f"提取结果: '{test_result}'")
-    
-        yield self._result(event, "\n".join(debug_info))
+
+        getter = getattr(self.plugin, "get_debug_injection_snapshot", None)
+        snapshot = getter(user_key) if callable(getter) else None
+        if is_admin:
+            lines = self._debug_event_admin_lines(user_key, snapshot)
+        else:
+            lines = self._debug_event_user_lines(user_key, snapshot)
+
+        yield self._result(event, "\n".join(lines))
         event.stop_event()
-    
-    async def debug_memory(self, event: AstrMessageEvent) -> AsyncGenerator[Any, None]:
-        """调试记忆系统"""
-        if not self._is_admin(event):
-            yield self._result(event, self._admin_denied_message(event))
-            event.stop_event()
-            return
-        
-        user_key = self.plugin._get_user_key(event)
-    
-        debug_info = [
-            "【记忆系统调试信息】",
-            f"用户标识: {user_key}",
-        ]
-    
+
+    async def _debug_memory_admin_lines(
+        self, event: AstrMessageEvent, user_key: str
+    ) -> list[str]:
+        lines = ["【记忆系统调试】", f"用户标识：{user_key}"]
         try:
-            # 测试短期记忆
-            recent_context = await self.memory_system.get_recent_context(user_key)
-            debug_info.append(f"\n近期上下文: {recent_context}")
-        
-            # 测试长期记忆
-            long_term_context = self.memory_system.get_relationship_context(user_key)
-            debug_info.append(f"\n长期关系上下文: {long_term_context}")
-        
-            # 获取记忆统计
-            memory_stats = await self.memory_system.get_user_memory_stats(user_key)
-            debug_info.append(f"\n记忆统计:")
-            debug_info.append(f"  长期记忆: {memory_stats['long_term_count']}条")
-            debug_info.append(f"  短期记忆: {memory_stats['recent_count']}条")
-            debug_info.append(f"  重要事件: {memory_stats['important_count']}个")
-            debug_info.append(f"  平均意义: {memory_stats['avg_significance']:.1f}")
-        
+            state = await self._load_state_readonly(user_key)
+            if state is None:
+                lines.extend([
+                    "",
+                    "未找到该用户的状态记录。",
+                    "提示：检查用户标识；群聊独立会话需要完整的「会话_用户」标识。",
+                ])
+            else:
+                lines.append("")
+                lines.extend(self._state_lines(state))
+                lines.append("")
+                lines.extend(await self._memory_stats_lines(user_key, state))
+                lines.append("")
+                lines.extend(self._last_decision_lines(user_key))
+                lines.append("")
+                lines.extend(self._last_update_lines(user_key))
+
+                lines.append("")
+                lines.append(await self.memory_system.get_recent_context(user_key))
+                lines.append("")
+                preview_getter = getattr(
+                    self.memory_system, "get_long_term_preview", None
+                )
+                if callable(preview_getter):
+                    lines.append(await preview_getter(user_key, limit=5))
+                else:
+                    lines.append(self.memory_system.get_relationship_context(user_key))
+
+                lines.append("")
+                lines.append("【当前注入预览】")
+                lines.append(
+                    "说明：按当前状态重建，不含本轮真实消息查询词；真实请求见「调试事件」。"
+                )
+                lines.append("")
+                try:
+                    preview = await self._build_injection_preview(event, state)
+                    lines.append(str(preview).strip())
+                except Exception as exc:
+                    lines.append(f"预览生成失败：{exc}")
         except Exception as e:
-            debug_info.append(f"\n调试过程中出错: {e}")
-    
-        yield self._result(event, "\n".join(debug_info))
+            lines.append(f"\n调试过程中出错：{e}")
+        return lines
+
+    async def _debug_memory_user_lines(
+        self, event: AstrMessageEvent, user_key: str
+    ) -> list[str]:
+        """普通用户视图：自己的状态/记忆摘要，不含内部指标与注入预览。"""
+        lines = ["【记忆概览】", f"用户标识：{user_key}"]
+        try:
+            state = await self._load_state_readonly(user_key)
+        except Exception as exc:
+            lines.append(f"\n读取失败：{exc}")
+            return lines
+
+        if state is None:
+            lines.extend([
+                "",
+                "暂无记录：尚未找到你的情感与记忆数据。",
+                "提示：先发送一条消息后再查看。",
+            ])
+            return lines
+
+        privacy = getattr(
+            self.config, "global_privacy_level", PrivacyLevel.DETAILED
+        )
+        if privacy == PrivacyLevel.FULL_SECRET:
+            lines.extend([
+                "",
+                "当前隐私级别为完全保密，暂不展示情感状态与记忆内容。",
+            ])
+            return lines
+
+        lines.append("")
+        lines.extend(self._state_lines(state))
+
+        try:
+            memory_stats = await self.memory_system.get_user_memory_stats(user_key)
+            lines.append("")
+            lines.append("【记忆统计】")
+            lines.append(
+                f"长期记忆：{memory_stats.get('long_term_count', 0)} 条 · "
+                f"短期记忆：{memory_stats.get('recent_count', 0)} 条"
+            )
+            lines.append(
+                f"重要事件：{memory_stats.get('important_count', 0)} 个"
+            )
+        except Exception as exc:
+            lines.append("")
+            lines.append(f"记忆统计读取失败：{exc}")
+
+        lines.append("")
+        lines.append("【最近更新】")
+        getter = getattr(self.plugin, "get_debug_update_snapshot", None)
+        update = getter(user_key) if callable(getter) else None
+        if isinstance(update, dict):
+            stamp = update.get("at") or 0
+            lines.append(
+                f"时间：{time.strftime('%m-%d %H:%M:%S', time.localtime(stamp))}"
+                f"（{_format_relative_time(stamp)}）"
+            )
+        else:
+            lines.append("暂无记录")
+
+        try:
+            lines.append("")
+            lines.append(
+                await self.memory_system.get_recent_context(
+                    user_key, include_metrics=False
+                )
+            )
+        except Exception as exc:
+            lines.append("")
+            lines.append(f"近期记忆读取失败：{exc}")
+
+        try:
+            preview_getter = getattr(
+                self.memory_system, "get_long_term_preview", None
+            )
+            lines.append("")
+            if callable(preview_getter):
+                lines.append(
+                    await preview_getter(user_key, limit=5, include_metrics=False)
+                )
+            else:
+                lines.append(self.memory_system.get_relationship_context(user_key))
+        except Exception as exc:
+            lines.append("")
+            lines.append(f"长期记忆读取失败：{exc}")
+        return lines
+
+    async def debug_memory(self, event: AstrMessageEvent, user_input: str = "") -> AsyncGenerator[Any, None]:
+        """查看记忆与状态摘要（管理员可查看完整调试信息与他人数据）"""
+        is_admin, user_key, denied = self._resolve_debug_access(event, user_input)
+        if denied:
+            yield self._result(event, denied)
+            event.stop_event()
+            return
+
+        if is_admin:
+            lines = await self._debug_memory_admin_lines(event, user_key)
+        else:
+            lines = await self._debug_memory_user_lines(event, user_key)
+
+        yield self._result(event, "\n".join(lines))
         event.stop_event()
-    
+
     async def fix_interaction_stats(self, event: AstrMessageEvent) -> AsyncGenerator[Any, None]:
         """修复互动统计数据"""
         if not self._is_admin(event):
