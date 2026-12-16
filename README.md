@@ -1,4 +1,4 @@
-# EmotionAI Pro · v4.4.0
+<h1 align="center">EmotionAI Pro · v4.4.0</h1>
 
 <p align="center">面向 AstrBot 的情感与关系插件，让角色态度随相处自然变化</p>
 

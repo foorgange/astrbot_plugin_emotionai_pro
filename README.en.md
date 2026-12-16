@@ -1,4 +1,4 @@
-# EmotionAI Pro · v4.4.0
+<h1 align="center">EmotionAI Pro · v4.4.0</h1>
 
 <p align="center">An emotion and relationship plugin for AstrBot that lets a character's attitude evolve naturally over time</p>
 
